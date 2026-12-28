@@ -3,3 +3,4 @@ pub mod index;
 pub mod jsonl;
 pub mod lock;
 pub mod output;
+pub mod ui;
