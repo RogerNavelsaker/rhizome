@@ -18,7 +18,7 @@ pub enum LockError {
     #[error("lock I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("timed out acquiring advisory file lock")]
-    Timeout,
+    TimedOut,
 }
 
 #[derive(Debug)]
@@ -48,7 +48,7 @@ impl FileLock {
                 Ok(()) => return Ok(Self { file }),
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     if Instant::now() >= deadline {
-                        return Err(LockError::Timeout);
+                        return Err(LockError::TimedOut);
                     }
                     thread::sleep(
                         Duration::from_millis(10)
@@ -79,11 +79,43 @@ mod tests {
             FileLock::acquire(path.path(), LockMode::Exclusive, Duration::from_secs(1)).unwrap();
         assert!(matches!(
             FileLock::acquire(path.path(), LockMode::Exclusive, Duration::from_millis(30)),
-            Err(LockError::Timeout)
+            Err(LockError::TimedOut)
         ));
         drop(held);
         assert!(
             FileLock::acquire(path.path(), LockMode::Exclusive, Duration::from_secs(1)).is_ok()
         );
+    }
+
+    #[test]
+    fn child_lock_helper() {
+        let Ok(path) = std::env::var("RHIZOME_LOCK_CHILD_PATH") else {
+            return;
+        };
+        let mode = std::env::var("RHIZOME_LOCK_CHILD_MODE").unwrap();
+        let result = FileLock::acquire(path, LockMode::Exclusive, Duration::from_millis(180));
+        match mode.as_str() {
+            "timeout" => assert!(matches!(result, Err(LockError::TimedOut))),
+            "acquire" => assert!(result.is_ok()),
+            _ => panic!("unknown helper mode"),
+        }
+    }
+
+    #[test]
+    fn spawned_process_observes_contention_timeout_and_drop_release() {
+        let path = NamedTempFile::new().unwrap();
+        let held =
+            FileLock::acquire(path.path(), LockMode::Exclusive, Duration::from_secs(1)).unwrap();
+        let run_child = |mode: &str| {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "lock::tests::child_lock_helper", "--nocapture"])
+                .env("RHIZOME_LOCK_CHILD_PATH", path.path())
+                .env("RHIZOME_LOCK_CHILD_MODE", mode)
+                .status()
+                .unwrap()
+        };
+        assert!(run_child("timeout").success());
+        drop(held);
+        assert!(run_child("acquire").success());
     }
 }
