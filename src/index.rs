@@ -46,12 +46,24 @@ fn fnv1a(b: &[u8]) -> u64 {
     })
 }
 pub async fn rebuild(db_path: impl AsRef<Path>, sources: &[Source]) -> turso::Result<Database> {
-    let path = db_path.as_ref();
-    let _lock = index_lock(path)?;
-    rebuild_locked(path, sources).await
+    rebuild_with_schema_version(db_path, sources, 1).await
 }
 
-async fn rebuild_locked(path: &Path, sources: &[Source]) -> turso::Result<Database> {
+pub async fn rebuild_with_schema_version(
+    db_path: impl AsRef<Path>,
+    sources: &[Source],
+    schema_version: u32,
+) -> turso::Result<Database> {
+    let path = db_path.as_ref();
+    let _lock = index_lock(path)?;
+    rebuild_locked(path, sources, schema_version).await
+}
+
+async fn rebuild_locked(
+    path: &Path,
+    sources: &[Source],
+    schema_version: u32,
+) -> turso::Result<Database> {
     let temp_path = temporary_path(path);
     let db = Builder::new_local(temp_path.to_string_lossy().as_ref())
         .build()
@@ -64,7 +76,7 @@ async fn rebuild_locked(path: &Path, sources: &[Source]) -> turso::Result<Databa
         "CREATE TABLE records (id TEXT PRIMARY KEY, content TEXT NOT NULL, source TEXT NOT NULL)",
     )
     .await?;
-    execute_in_transaction(&tx, "CREATE TABLE source_state (path TEXT PRIMARY KEY, hash TEXT NOT NULL, mtime_ns TEXT NOT NULL)").await?;
+    execute_in_transaction(&tx, "CREATE TABLE source_state (path TEXT PRIMARY KEY, hash TEXT NOT NULL, mtime_ns TEXT NOT NULL, schema_version INTEGER NOT NULL)").await?;
     for src in sources {
         let state = source_state(&src.path).map_err(|e| turso::Error::Error(e.to_string()))?;
         let mut reader =
@@ -83,10 +95,11 @@ async fn rebuild_locked(path: &Path, sources: &[Source]) -> turso::Result<Databa
             execute_in_transaction(&tx, &sql).await?;
         }
         let sql = format!(
-            "INSERT OR REPLACE INTO source_state (path,hash,mtime_ns) VALUES ({},{},{});",
+            "INSERT OR REPLACE INTO source_state (path,hash,mtime_ns,schema_version) VALUES ({},{},{},{});",
             quote(&state.path),
             quote(&state.hash),
-            quote(&state.mtime_ns.to_string())
+            quote(&state.mtime_ns.to_string()),
+            schema_version
         );
         execute_in_transaction(&tx, &sql).await?;
     }
@@ -114,9 +127,21 @@ pub async fn rebuild_if_changed(
     db_path: impl AsRef<Path>,
     sources: &[Source],
 ) -> turso::Result<(Database, bool)> {
+    rebuild_if_changed_with_schema_version(db_path, sources, 1).await
+}
+
+pub async fn rebuild_if_changed_with_schema_version(
+    db_path: impl AsRef<Path>,
+    sources: &[Source],
+    schema_version: u32,
+) -> turso::Result<(Database, bool)> {
     let path = db_path.as_ref();
     let _lock = index_lock(path)?;
-    if path.exists() && sources_unchanged(path, sources).await? {
+    if path.exists()
+        && sources_unchanged(path, sources, schema_version)
+            .await
+            .unwrap_or(false)
+    {
         return Ok((
             Builder::new_local(path.to_string_lossy().as_ref())
                 .build()
@@ -124,7 +149,7 @@ pub async fn rebuild_if_changed(
             false,
         ));
     }
-    Ok((rebuild_locked(path, sources).await?, true))
+    Ok((rebuild_locked(path, sources, schema_version).await?, true))
 }
 
 fn index_lock(path: &Path) -> turso::Result<FileLock> {
@@ -137,19 +162,30 @@ fn index_lock(path: &Path) -> turso::Result<FileLock> {
     .map_err(|error| turso::Error::Error(format!("failed to acquire index lock: {error}")))
 }
 
-async fn sources_unchanged(path: &Path, sources: &[Source]) -> turso::Result<bool> {
+async fn sources_unchanged(
+    path: &Path,
+    sources: &[Source],
+    schema_version: u32,
+) -> turso::Result<bool> {
     let db = Builder::new_local(path.to_string_lossy().as_ref())
         .build()
         .await?;
     let conn = db.connect()?;
     let mut rows = conn
-        .query("SELECT path, hash, mtime_ns FROM source_state", ())
+        .query(
+            "SELECT path, hash, mtime_ns, schema_version FROM source_state",
+            (),
+        )
         .await?;
     let mut stored = std::collections::HashMap::new();
     while let Some(row) = rows.next().await? {
         stored.insert(
             row.get::<String>(0)?,
-            (row.get::<String>(1)?, row.get::<String>(2)?),
+            (
+                row.get::<String>(1)?,
+                row.get::<String>(2)?,
+                row.get::<i64>(3)?,
+            ),
         );
     }
     if stored.len() != sources.len() {
@@ -157,7 +193,13 @@ async fn sources_unchanged(path: &Path, sources: &[Source]) -> turso::Result<boo
     }
     for source in sources {
         let state = source_state(&source.path).map_err(|e| turso::Error::Error(e.to_string()))?;
-        if stored.get(&state.path) != Some(&(state.hash, state.mtime_ns.to_string())) {
+        if stored.get(&state.path)
+            != Some(&(
+                state.hash,
+                state.mtime_ns.to_string(),
+                i64::from(schema_version),
+            ))
+        {
             return Ok(false);
         }
     }
@@ -252,6 +294,78 @@ mod tests {
             "second"
         );
 
+        let _ = fs::remove_file(source);
+        let _ = fs::remove_file(db);
+    }
+
+    #[tokio::test]
+    async fn schema_version_mismatch_rebuilds() {
+        let base =
+            std::env::temp_dir().join(format!("rhizome-index-version-{}", std::process::id()));
+        let source = base.with_extension("jsonl");
+        let db = base.with_extension("db");
+        crate::jsonl::atomic_write_jsonl(
+            &source,
+            &[SourceRecord {
+                id: "a".into(),
+                content: "v1".into(),
+            }],
+        )
+        .unwrap();
+        let sources = [Source {
+            path: source.clone(),
+        }];
+        let (_, rebuilt) = rebuild_if_changed_with_schema_version(&db, &sources, 1)
+            .await
+            .unwrap();
+        assert!(rebuilt);
+        let (_, rebuilt) = rebuild_if_changed_with_schema_version(&db, &sources, 2)
+            .await
+            .unwrap();
+        assert!(rebuilt);
+        let _ = fs::remove_file(source);
+        let _ = fs::remove_file(db);
+    }
+
+    #[tokio::test]
+    async fn corrupt_index_is_rebuilt() {
+        let base =
+            std::env::temp_dir().join(format!("rhizome-index-corrupt-{}", std::process::id()));
+        let source = base.with_extension("jsonl");
+        let db = base.with_extension("db");
+        crate::jsonl::atomic_write_jsonl(
+            &source,
+            &[SourceRecord {
+                id: "a".into(),
+                content: "ok".into(),
+            }],
+        )
+        .unwrap();
+        fs::write(&db, b"not a database").unwrap();
+        let (database, rebuilt) = rebuild_if_changed_with_schema_version(
+            &db,
+            &[Source {
+                path: source.clone(),
+            }],
+            1,
+        )
+        .await
+        .unwrap();
+        assert!(rebuilt);
+        let conn = database.connect().unwrap();
+        let mut rows = conn
+            .query("SELECT content FROM records WHERE id='a'", ())
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.next()
+                .await
+                .unwrap()
+                .unwrap()
+                .get::<String>(0)
+                .unwrap(),
+            "ok"
+        );
         let _ = fs::remove_file(source);
         let _ = fs::remove_file(db);
     }
