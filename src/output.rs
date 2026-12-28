@@ -97,6 +97,91 @@ impl<T: Serialize> Envelope<T> {
     pub fn to_json(&self) -> serde_json::Result<String> {
         serde_json::to_string(self)
     }
+
+    pub fn to_toon(&self) -> serde_json::Result<String> {
+        let ok = serde_json::to_value(self.ok)?;
+        let data = serde_json::to_value(&self.data)?;
+        let error = serde_json::to_value(&self.error)?;
+        Ok(format!(
+            "ok: {}\n{}\n{}",
+            encode_toon(&ok, 0),
+            encode_envelope_field("data", &data),
+            encode_envelope_field("error", &error),
+        ))
+    }
+
+    pub fn serialize(&self, mode: OutputMode) -> serde_json::Result<String> {
+        match mode {
+            OutputMode::Json | OutputMode::Robot => self.to_json(),
+            OutputMode::Toon => self.to_toon(),
+            OutputMode::Human => self.to_json(),
+        }
+    }
+}
+
+fn encode_toon(value: &serde_json::Value, depth: usize) -> String {
+    match value {
+        serde_json::Value::Object(object) => {
+            let mut lines = Vec::new();
+            for (key, value) in object {
+                let prefix = format!("{}{}:", "  ".repeat(depth), key);
+                match value {
+                    serde_json::Value::Object(nested) if !nested.is_empty() => {
+                        lines.push(prefix);
+                        lines.push(encode_toon(
+                            &serde_json::Value::Object(nested.clone()),
+                            depth + 1,
+                        ));
+                    }
+                    serde_json::Value::Array(items) if !items.is_empty() => {
+                        lines.push(format!("{prefix} [{}]", items.len()));
+                        for item in items {
+                            lines.push(format!(
+                                "{}- {}",
+                                "  ".repeat(depth + 1),
+                                encode_toon(item, depth + 2)
+                            ));
+                        }
+                    }
+                    _ => lines.push(format!("{prefix} {}", encode_scalar(value))),
+                }
+            }
+            lines.join("\n")
+        }
+        serde_json::Value::Array(items) => items
+            .iter()
+            .map(|item| format!("{}- {}", "  ".repeat(depth), encode_toon(item, depth + 1)))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => encode_scalar(value),
+    }
+}
+
+fn encode_envelope_field(key: &str, value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Object(object) if !object.is_empty() => {
+            format!("{key}:\n{}", encode_toon(value, 1))
+        }
+        serde_json::Value::Array(items) if !items.is_empty() => format!(
+            "{key}: [{}]\n{}",
+            items.len(),
+            items
+                .iter()
+                .map(|item| format!("  - {}", encode_toon(item, 1)))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ),
+        _ => format!("{key}: {}", encode_scalar(value)),
+    }
+}
+
+fn encode_scalar(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(value) => {
+            serde_json::to_string(value).expect("string serializes")
+        }
+        _ => value.to_string(),
+    }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(i32)]
@@ -123,6 +208,28 @@ mod tests {
             r#"{"ok":false,"data":null,"error":{"code":"bad","message":"no"}}"#
         );
         assert_eq!(ExitCode::Conflict as i32, 4);
+    }
+
+    #[test]
+    fn toon_serializes_envelopes_and_nested_values() {
+        assert_eq!(
+            Envelope::success(
+                serde_json::json!({"n": 1, "tags": ["oak", "ash"], "meta": {"active": true}})
+            )
+            .to_toon()
+            .unwrap(),
+            "ok: true\ndata:\n  meta:\n    active: true\n  n: 1\n  tags: [2]\n    - \"oak\"\n    - \"ash\"\nerror: null"
+        );
+        assert_eq!(
+            Envelope::<()>::failure("bad", "no")
+                .serialize(OutputMode::Toon)
+                .unwrap(),
+            "ok: false\ndata: null\nerror:\n  code: \"bad\"\n  message: \"no\""
+        );
+        assert_eq!(
+            Envelope::success(7).serialize(OutputMode::Json).unwrap(),
+            r#"{"ok":true,"data":7,"error":null}"#
+        );
     }
 
     #[test]
