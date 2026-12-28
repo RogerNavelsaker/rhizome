@@ -1,0 +1,5 @@
+# Den environment for rhizome.
+include = ["hub.rust"]
+
+[envs]
+hub = "github:RogerNavelsaker/denhub"
