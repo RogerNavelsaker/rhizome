@@ -297,4 +297,48 @@ mod tests {
                 .1
         );
     }
+
+    #[tokio::test]
+    async fn corrupt_database_bytes_are_rebuilt_and_records_restored() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("source.jsonl");
+        let db = dir.path().join("index.db");
+        crate::jsonl::atomic_write_jsonl(
+            &source,
+            &[SourceRecord {
+                id: "stable".into(),
+                content: "rebuilt".into(),
+            }],
+        )
+        .unwrap();
+        let sources = [Source { path: source }];
+        rebuild_if_changed_with_schema_version(&db, &sources, 4)
+            .await
+            .unwrap();
+        fs::write(&db, b"corrupt database bytes").unwrap();
+        let (database, rebuilt) = rebuild_if_changed_with_schema_version(&db, &sources, 4)
+            .await
+            .unwrap();
+        assert!(rebuilt);
+        let conn = database.connect().unwrap();
+        let mut rows = conn
+            .query("SELECT content FROM records WHERE id=?1", ("stable",))
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.next()
+                .await
+                .unwrap()
+                .unwrap()
+                .get::<String>(0)
+                .unwrap(),
+            "rebuilt"
+        );
+        assert!(
+            rebuild_if_changed_with_schema_version(&db, &sources, 5)
+                .await
+                .unwrap()
+                .1
+        );
+    }
 }
