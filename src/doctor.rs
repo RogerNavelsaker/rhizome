@@ -1,19 +1,20 @@
+#[cfg(feature = "turso")]
 use crate::{
     index::Source,
     lock::{FileLock, LockMode},
 };
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::path::{Path, PathBuf};
+#[cfg(feature = "turso")]
+use std::{fs, time::Duration};
 use thiserror::Error;
+#[cfg(feature = "turso")]
 use turso::Builder;
 
 #[derive(Debug, Error)]
 pub enum DoctorError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    #[cfg(feature = "turso")]
     #[error("database error: {0}")]
     Database(#[from] turso::Error),
     #[error("lock error: {0}")]
@@ -28,6 +29,7 @@ pub struct DoctorReport {
 }
 
 /// Check store directory, lock creation, index timestamps, and stored schema version.
+#[cfg(feature = "turso")]
 pub async fn doctor(
     store_root: impl AsRef<Path>,
     lock_path: impl AsRef<Path>,
@@ -65,6 +67,7 @@ pub async fn doctor(
     })
 }
 
+#[cfg(feature = "turso")]
 async fn read_schema_version(index: &Path) -> Result<Option<u32>, turso::Error> {
     let db = Builder::new_local(index.to_string_lossy().as_ref())
         .build()
@@ -83,7 +86,7 @@ pub fn default_lock_path(store_root: impl AsRef<Path>) -> PathBuf {
     store_root.as_ref().join(".rhizome.lock")
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "turso"))]
 mod tests {
     use super::*;
     use crate::index::{SourceRecord, rebuild};
