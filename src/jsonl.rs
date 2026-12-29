@@ -13,6 +13,7 @@ pub enum StoreError {
     Io(#[from] io::Error),
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
+    #[cfg(feature = "turso")]
     #[error("database error: {0}")]
     Database(#[from] turso::Error),
     #[error("lock error: {0}")]
