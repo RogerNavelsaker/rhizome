@@ -15,7 +15,10 @@ pub enum OutputMode {
 pub struct OutputArgs {
     #[arg(long, help = "Deprecated: use --format json")]
     pub json: bool,
-    #[arg(long, help = "Deprecated: use --format robot")]
+    #[arg(
+        long,
+        help = "Non-interactive machine mode override (suppresses interactive behavior, forces machine output)"
+    )]
     pub robot: bool,
     #[arg(long, value_enum)]
     pub format: Option<OutputMode>,
