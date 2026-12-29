@@ -19,7 +19,7 @@ pub enum DoctorError {
     #[error("lock error: {0}")]
     Lock(#[from] crate::lock::LockError),
 }
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct DoctorReport {
     pub store_root_exists: bool,
     pub lock_writable: bool,
@@ -54,17 +54,7 @@ pub async fn doctor(
                 index_fresh = false;
             }
         }
-        let db = Builder::new_local(index.to_string_lossy().as_ref())
-            .build()
-            .await?;
-        let conn = db.connect()?;
-        let mut rows = conn
-            .query("SELECT schema_version FROM source_state LIMIT 1", ())
-            .await?;
-        if let Some(row) = rows.next().await? {
-            let version = row.get::<i64>(0)?;
-            schema_version = u32::try_from(version).ok();
-        }
+        schema_version = read_schema_version(index).await.unwrap_or(None);
         index_fresh &= schema_version == Some(expected_schema);
     }
     Ok(DoctorReport {
@@ -72,6 +62,20 @@ pub async fn doctor(
         lock_writable,
         index_fresh,
         schema_version,
+    })
+}
+
+async fn read_schema_version(index: &Path) -> Result<Option<u32>, turso::Error> {
+    let db = Builder::new_local(index.to_string_lossy().as_ref())
+        .build()
+        .await?;
+    let conn = db.connect()?;
+    let mut rows = conn
+        .query("SELECT schema_version FROM source_state LIMIT 1", ())
+        .await?;
+    Ok(match rows.next().await? {
+        Some(row) => u32::try_from(row.get::<i64>(0)?).ok(),
+        None => None,
     })
 }
 
@@ -84,6 +88,17 @@ mod tests {
     use super::*;
     use crate::index::{SourceRecord, rebuild};
     use tempfile::tempdir;
+    #[tokio::test]
+    async fn corrupt_index_is_stale() {
+        let dir = tempdir().unwrap();
+        let index = dir.path().join("index.db");
+        std::fs::write(&index, b"corrupt database").unwrap();
+        let report = doctor(dir.path(), default_lock_path(dir.path()), index, &[], 1)
+            .await
+            .unwrap();
+        assert!(!report.index_fresh);
+        assert!(serde_json::to_string(&report).is_ok());
+    }
     #[tokio::test]
     async fn checks_store_lock_and_schema() {
         let dir = tempdir().unwrap();

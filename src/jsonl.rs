@@ -21,7 +21,10 @@ pub enum StoreError {
 
 pub fn atomic_write(path: impl AsRef<Path>, contents: &[u8]) -> Result<(), StoreError> {
     let path = path.as_ref();
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
     let mut temp = NamedTempFile::new_in(parent)?;
     temp.write_all(contents)?;
@@ -80,9 +83,76 @@ pub fn open_jsonl(path: impl AsRef<Path>) -> Result<JsonlReader<BufReader<File>>
     Ok(JsonlReader::new(BufReader::new(File::open(path)?)))
 }
 
+/// A malformed JSONL line and its one-based line number.
+pub type JsonlLineError = (usize, serde_json::Error);
+/// Records and malformed lines found while reading JSONL.
+pub type LenientJsonl<T> = (Vec<T>, Vec<JsonlLineError>);
+
+/// Read valid records and report malformed nonempty lines by line number.
+pub fn read_jsonl_lenient<T: DeserializeOwned>(
+    path: impl AsRef<Path>,
+) -> Result<LenientJsonl<T>, StoreError> {
+    let reader = BufReader::new(File::open(path)?);
+    let mut records = Vec::new();
+    let mut errors = Vec::new();
+    for (index, line) in reader.lines().enumerate() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str(&line) {
+            Ok(record) => records.push(record),
+            Err(error) => errors.push((index + 1, error)),
+        }
+    }
+    Ok((records, errors))
+}
+
+/// Serialize a read-modify-write operation under an exclusive advisory lock.
+pub fn locked_update_jsonl<T, F>(path: impl AsRef<Path>, update: F) -> Result<(), StoreError>
+where
+    T: Serialize + DeserializeOwned,
+    F: FnOnce(&mut Vec<T>) -> Result<(), StoreError>,
+{
+    let path = path.as_ref();
+    let mut lock_name = path.as_os_str().to_os_string();
+    lock_name.push(".lock");
+    let _lock = crate::lock::FileLock::acquire(
+        Path::new(&lock_name),
+        crate::lock::LockMode::Exclusive,
+        std::time::Duration::from_secs(30),
+    )?;
+    let mut records = Vec::new();
+    if path.exists() {
+        let mut reader = open_jsonl(path)?;
+        while let Some(record) = reader.read_next()? {
+            records.push(record);
+        }
+    }
+    update(&mut records)?;
+    atomic_write_jsonl(path, &records)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bare_filename_and_lenient_update() {
+        let name = format!("rhizome-test-{}.jsonl", std::process::id());
+        atomic_write(&name, b"1\ninvalid\n2\n").unwrap();
+        let (values, errors) = read_jsonl_lenient::<u32>(&name).unwrap();
+        assert_eq!(values, vec![1, 2]);
+        assert_eq!(errors[0].0, 2);
+        atomic_write_jsonl(&name, &values).unwrap();
+        locked_update_jsonl(&name, |values: &mut Vec<u32>| {
+            values.push(3);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(read_jsonl_lenient::<u32>(&name).unwrap().0, vec![1, 2, 3]);
+        std::fs::remove_file(&name).unwrap();
+        std::fs::remove_file(format!("{name}.lock")).unwrap();
+    }
     #[test]
     fn atomic_round_trip() {
         let dir = tempfile::tempdir().unwrap();

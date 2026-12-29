@@ -2,7 +2,7 @@ use clap::Command;
 use clap_complete::{Generator, Shell, generate};
 use std::io::Write;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
 pub enum CompletionShell {
     Bash,
     Zsh,
