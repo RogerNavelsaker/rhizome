@@ -6,6 +6,38 @@ use serde::Serialize;
 
 use crate::output::Envelope;
 
+/// Shared status symbols for terminal output.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Icon {
+    Ok,
+    Warn,
+    Err,
+    Info,
+    Active,
+    Done,
+    Blocked,
+}
+
+impl Icon {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "✓",
+            Self::Warn => "⚠",
+            Self::Err => "✗",
+            Self::Info => "ℹ",
+            Self::Active => "●",
+            Self::Done => "✓",
+            Self::Blocked => "⊘",
+        }
+    }
+}
+
+impl std::fmt::Display for Icon {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Style {
     color: bool,
@@ -43,6 +75,31 @@ impl Style {
     }
     pub fn err(self, text: &str) -> String {
         self.paint(text, "31")
+    }
+    pub fn info(self, text: &str) -> String {
+        self.accent(text)
+    }
+    pub fn active(self, text: &str) -> String {
+        self.accent(text)
+    }
+    pub fn done(self, text: &str) -> String {
+        self.ok(text)
+    }
+    pub fn blocked(self, text: &str) -> String {
+        self.err(text)
+    }
+
+    /// Render a status icon using its corresponding palette color.
+    pub fn icon(self, icon: Icon) -> String {
+        match icon {
+            Icon::Ok => self.ok(icon.as_str()),
+            Icon::Warn => self.warn(icon.as_str()),
+            Icon::Err => self.err(icon.as_str()),
+            Icon::Info => self.info(icon.as_str()),
+            Icon::Active => self.active(icon.as_str()),
+            Icon::Done => self.done(icon.as_str()),
+            Icon::Blocked => self.blocked(icon.as_str()),
+        }
     }
     pub fn dim(self, text: &str) -> String {
         self.paint(text, "2")
@@ -193,6 +250,24 @@ pub fn json_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_icons_use_shared_colors() {
+        let plain = Style::new(false, false);
+        let color = Style::new(true, false);
+        for (icon, code) in [
+            (Icon::Ok, "32"),
+            (Icon::Warn, "33"),
+            (Icon::Err, "31"),
+            (Icon::Info, "36"),
+            (Icon::Active, "36"),
+            (Icon::Done, "32"),
+            (Icon::Blocked, "31"),
+        ] {
+            assert_eq!(plain.icon(icon), icon.to_string());
+            assert_eq!(color.icon(icon), format!("\x1b[{code}m{icon}\x1b[0m"));
+        }
+    }
 
     #[test]
     fn table_handles_unicode_and_ansi() {

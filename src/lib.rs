@@ -4,6 +4,7 @@ pub mod doctor;
 pub mod index;
 pub mod jsonl;
 pub mod lock;
+pub mod merge;
 pub mod output;
 pub mod ui;
 
@@ -49,17 +50,27 @@ impl StoreRef {
 
 /// Finds the nearest ancestor containing the requested store marker directory.
 pub fn find_store_root(start: &Path, marker: &str) -> Option<PathBuf> {
-    if let Ok(output) = std::process::Command::new("git")
-        .arg("-C")
-        .arg(start)
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .output()
-        && output.status.success()
-        && let Ok(common) = String::from_utf8(output.stdout)
-        && let Some(root) = Path::new(common.trim()).parent()
-        && root.join(marker).is_dir()
-    {
-        return Some(root.to_path_buf());
+    let existing = start.ancestors().find(|path| path.is_dir());
+    let boundary = existing.and_then(|path| {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .args(["rev-parse", "--show-toplevel"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let root = String::from_utf8(output.stdout).ok()?;
+        std::fs::canonicalize(root.trim()).ok()
+    });
+    if let Some(boundary) = boundary {
+        let start = std::fs::canonicalize(existing?).ok()?;
+        return start
+            .ancestors()
+            .take_while(|path| path.starts_with(&boundary))
+            .find(|path| path.join(marker).is_dir())
+            .map(Path::to_path_buf);
     }
     start
         .ancestors()
@@ -113,7 +124,15 @@ mod tests {
             .success()
         );
         std::fs::create_dir(repo.join(".seeds")).unwrap();
-        assert_eq!(find_store_root(&tree, ".seeds"), Some(repo));
+        std::fs::create_dir(dir.path().join(".seeds")).unwrap();
+        assert_eq!(find_store_root(&tree, ".seeds"), None);
+        std::fs::create_dir(tree.join(".seeds")).unwrap();
+        let nested = tree.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let store = StoreRef::discover(&nested, "seeds", ".seeds").unwrap();
+        assert_eq!(store.root, tree);
+        std::fs::write(store.root.join(".seeds/data"), "worktree").unwrap();
+        assert!(!repo.join(".seeds/data").exists());
     }
     #[test]
     fn finds_store_root_in_parent() {
