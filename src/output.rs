@@ -3,6 +3,7 @@ use std::io::IsTerminal;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
 pub enum OutputMode {
+    #[value(alias = "table")]
     Human,
     Json,
     Robot,
@@ -12,9 +13,9 @@ pub enum OutputMode {
 /// Shared output flags. Explicit robot and JSON flags take precedence over format.
 #[derive(Clone, Debug, Default, clap::Args)]
 pub struct OutputArgs {
-    #[arg(long)]
+    #[arg(long, help = "Deprecated: use --format json")]
     pub json: bool,
-    #[arg(long)]
+    #[arg(long, help = "Deprecated: use --format robot")]
     pub robot: bool,
     #[arg(long, value_enum)]
     pub format: Option<OutputMode>,
@@ -32,12 +33,14 @@ impl OutputArgs {
             OutputMode::Robot
         } else if self.json {
             OutputMode::Json
+        } else if let Some(format) = self.format {
+            format
+        } else if let Some(env_mode) = output_mode_from_env() {
+            env_mode
+        } else if terminal {
+            OutputMode::Human
         } else {
-            self.format.unwrap_or(if terminal {
-                OutputMode::Human
-            } else {
-                OutputMode::Json
-            })
+            OutputMode::Json
         }
     }
 }
@@ -73,11 +76,13 @@ impl OutputMode {
             }
             index += 1;
         }
-        Ok(format.unwrap_or(if stdout_is_terminal {
-            Self::Human
-        } else {
-            Self::Json
-        }))
+        Ok(format.or_else(output_mode_from_env).unwrap_or(
+            if stdout_is_terminal {
+                Self::Human
+            } else {
+                Self::Json
+            },
+        ))
     }
 
     pub fn for_stdout<I, S>(args: I) -> Result<Self, String>
@@ -89,9 +94,17 @@ impl OutputMode {
     }
 }
 
+fn output_mode_from_env() -> Option<OutputMode> {
+    std::env::var("RHIZOME_OUTPUT")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .and_then(|v| parse_output_mode(&v).ok())
+}
+
 fn parse_output_mode(value: &str) -> Result<OutputMode, String> {
     match value {
-        "human" => Ok(OutputMode::Human),
+        "human" | "table" => Ok(OutputMode::Human),
         "json" => Ok(OutputMode::Json),
         "robot" => Ok(OutputMode::Robot),
         "toon" => Ok(OutputMode::Toon),
@@ -241,6 +254,7 @@ mod tests {
     use super::*;
     #[test]
     fn typed_flags_and_nested_arrays() {
+        let _guard = ENV_LOCK.lock().unwrap();
         use clap::Parser;
         #[derive(Parser)]
         struct Cli {
@@ -306,6 +320,7 @@ mod tests {
 
     #[test]
     fn resolves_output_mode_from_flags_and_tty() {
+        let _guard = ENV_LOCK.lock().unwrap();
         assert_eq!(
             OutputMode::resolve(std::iter::empty::<&str>(), true).unwrap(),
             OutputMode::Human
@@ -330,6 +345,110 @@ mod tests {
             OutputMode::resolve(["--format=human"], false).unwrap(),
             OutputMode::Human
         );
+        assert_eq!(
+            OutputMode::resolve(["--format", "table"], false).unwrap(),
+            OutputMode::Human
+        );
+        assert_eq!(
+            OutputMode::resolve(["--format=table"], false).unwrap(),
+            OutputMode::Human
+        );
         assert!(OutputMode::resolve(["--format"], true).is_err());
+    }
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn clap_parses_format_table_alias() {
+        use clap::Parser;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            output: OutputArgs,
+        }
+
+        let flags = Cli::try_parse_from(["test", "--format", "table"])
+            .unwrap()
+            .output;
+        assert_eq!(flags.format, Some(OutputMode::Human));
+        assert_eq!(flags.resolve_for_terminal(false), OutputMode::Human);
+
+        let flags_eq = Cli::try_parse_from(["test", "--format=table"])
+            .unwrap()
+            .output;
+        assert_eq!(flags_eq.format, Some(OutputMode::Human));
+    }
+
+    #[test]
+    fn rhizome_output_env_var_fallback_and_precedence() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let prev = std::env::var_os("RHIZOME_OUTPUT");
+
+        // Fallback when no CLI flags are given
+        unsafe { std::env::set_var("RHIZOME_OUTPUT", "toon") };
+        assert_eq!(
+            OutputArgs::default().resolve_for_terminal(true),
+            OutputMode::Toon
+        );
+        assert_eq!(
+            OutputMode::resolve(std::iter::empty::<&str>(), true).unwrap(),
+            OutputMode::Toon
+        );
+
+        // "table" in env var resolves to Human
+        unsafe { std::env::set_var("RHIZOME_OUTPUT", "table") };
+        assert_eq!(
+            OutputArgs::default().resolve_for_terminal(false),
+            OutputMode::Human
+        );
+
+        // CLI flags override RHIZOME_OUTPUT
+        unsafe { std::env::set_var("RHIZOME_OUTPUT", "toon") };
+        let with_format = OutputArgs {
+            format: Some(OutputMode::Json),
+            ..Default::default()
+        };
+        assert_eq!(with_format.resolve_for_terminal(true), OutputMode::Json);
+        let with_robot = OutputArgs {
+            robot: true,
+            ..Default::default()
+        };
+        assert_eq!(with_robot.resolve_for_terminal(true), OutputMode::Robot);
+        assert_eq!(
+            OutputMode::resolve(["--json"], true).unwrap(),
+            OutputMode::Json
+        );
+        assert_eq!(
+            OutputMode::resolve(["--format", "human"], false).unwrap(),
+            OutputMode::Human
+        );
+
+        // Empty or invalid RHIZOME_OUTPUT falls back to TTY/piped default
+        unsafe { std::env::set_var("RHIZOME_OUTPUT", "") };
+        assert_eq!(
+            OutputArgs::default().resolve_for_terminal(true),
+            OutputMode::Human
+        );
+        assert_eq!(
+            OutputArgs::default().resolve_for_terminal(false),
+            OutputMode::Json
+        );
+
+        unsafe { std::env::set_var("RHIZOME_OUTPUT", "invalid-mode") };
+        assert_eq!(
+            OutputArgs::default().resolve_for_terminal(true),
+            OutputMode::Human
+        );
+        assert_eq!(
+            OutputMode::resolve(std::iter::empty::<&str>(), false).unwrap(),
+            OutputMode::Json
+        );
+
+        unsafe {
+            match prev {
+                Some(val) => std::env::set_var("RHIZOME_OUTPUT", val),
+                None => std::env::remove_var("RHIZOME_OUTPUT"),
+            }
+        }
     }
 }
