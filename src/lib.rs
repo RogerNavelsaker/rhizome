@@ -49,6 +49,18 @@ impl StoreRef {
 
 /// Finds the nearest ancestor containing the requested store marker directory.
 pub fn find_store_root(start: &Path, marker: &str) -> Option<PathBuf> {
+    if let Ok(output) = std::process::Command::new("git")
+        .arg("-C")
+        .arg(start)
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .output()
+        && output.status.success()
+        && let Ok(common) = String::from_utf8(output.stdout)
+        && let Some(root) = Path::new(common.trim()).parent()
+        && root.join(marker).is_dir()
+    {
+        return Some(root.to_path_buf());
+    }
     start
         .ancestors()
         .find(|path| path.join(marker).is_dir())
@@ -59,6 +71,50 @@ pub fn find_store_root(start: &Path, marker: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn discovers_store_from_linked_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let tree = dir.path().join("tree");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        assert!(git(&["init", "-q"]).status.success());
+        assert!(
+            git(&[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "initial"
+            ])
+            .status
+            .success()
+        );
+        assert!(
+            git(&[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "test",
+                tree.to_str().unwrap()
+            ])
+            .status
+            .success()
+        );
+        std::fs::create_dir(repo.join(".seeds")).unwrap();
+        assert_eq!(find_store_root(&tree, ".seeds"), Some(repo));
+    }
     #[test]
     fn finds_store_root_in_parent() {
         let base = std::env::temp_dir().join(format!("rhizome-root-{}", std::process::id()));

@@ -14,10 +14,18 @@ pub struct Style {
 impl Style {
     /// Detect terminal color support from the output stream and `NO_COLOR`.
     pub fn for_stdout() -> Self {
-        Self::new(
-            std::io::stdout().is_terminal(),
-            std::env::var_os("NO_COLOR").is_some(),
-        )
+        Self::for_stream(std::io::stdout().is_terminal())
+    }
+
+    pub fn for_stderr() -> Self {
+        Self::for_stream(std::io::stderr().is_terminal())
+    }
+
+    fn for_stream(terminal: bool) -> Self {
+        let nonempty = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+        Self {
+            color: nonempty("FORCE_COLOR") || (terminal && !nonempty("NO_COLOR")),
+        }
     }
 
     /// Construct explicitly, useful for callers with a custom output stream.
@@ -25,6 +33,25 @@ impl Style {
         Self {
             color: is_terminal && !no_color,
         }
+    }
+
+    pub fn ok(self, text: &str) -> String {
+        self.paint(text, "32")
+    }
+    pub fn warn(self, text: &str) -> String {
+        self.paint(text, "33")
+    }
+    pub fn err(self, text: &str) -> String {
+        self.paint(text, "31")
+    }
+    pub fn dim(self, text: &str) -> String {
+        self.paint(text, "2")
+    }
+    pub fn accent(self, text: &str) -> String {
+        self.paint(text, "36")
+    }
+    pub fn heading(self, text: &str) -> String {
+        self.paint(text, "1")
     }
 
     pub fn color_enabled(self) -> bool {
@@ -48,6 +75,24 @@ pub fn header(tool: &str, version: &str, style: Style) -> String {
     )
 }
 
+fn visible_width(text: &str) -> usize {
+    let mut chars = text.chars().peekable();
+    let mut width = 0;
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for code in chars.by_ref() {
+                if ('@'..='~').contains(&code) {
+                    break;
+                }
+            }
+        } else {
+            width += unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        }
+    }
+    width
+}
+
 pub fn table(headers: &[&str], rows: &[Vec<String>]) -> String {
     if headers.is_empty() {
         return String::new();
@@ -56,8 +101,8 @@ pub fn table(headers: &[&str], rows: &[Vec<String>]) -> String {
         .map(|column| {
             rows.iter()
                 .filter_map(|row| row.get(column))
-                .map(String::len)
-                .chain(std::iter::once(headers[column].len()))
+                .map(|cell| visible_width(cell))
+                .chain(std::iter::once(visible_width(headers[column])))
                 .max()
                 .unwrap_or(0)
         })
@@ -67,10 +112,11 @@ pub fn table(headers: &[&str], rows: &[Vec<String>]) -> String {
             .iter()
             .enumerate()
             .map(|(i, width)| {
+                let cell = cells.get(i).map_or("", String::as_str);
                 format!(
-                    "{:<width$}",
-                    cells.get(i).map_or("", String::as_str),
-                    width = width
+                    "{}{}",
+                    cell,
+                    " ".repeat(width.saturating_sub(visible_width(cell)))
                 )
             })
             .collect::<Vec<_>>()
@@ -148,6 +194,48 @@ pub fn json_error(
 mod tests {
     use super::*;
 
+    #[test]
+    fn table_handles_unicode_and_ansi() {
+        assert_eq!(
+            table(
+                &["Name", "Value"],
+                &[vec!["\x1b[31mé\x1b[0m".into(), "x".into()]]
+            ),
+            "Name  Value\n────  ─────\n\x1b[31mé\x1b[0m     x"
+        );
+    }
+    #[test]
+    fn stderr_style_uses_stream_and_environment() {
+        assert_eq!(
+            Style::for_stderr(),
+            Style::for_stream(std::io::stderr().is_terminal())
+        );
+        let exe = std::env::current_exe().unwrap();
+        for (no, force, expected) in [("", "", false), ("1", "", false), ("1", "1", true)] {
+            let status = std::process::Command::new(&exe)
+                .args(["--exact", "ui::tests::color_child"])
+                .env("NO_COLOR", no)
+                .env("FORCE_COLOR", force)
+                .env("RHIZOME_EXPECT_COLOR", expected.to_string())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+    }
+    #[test]
+    fn color_child() {
+        if let Ok(expected) = std::env::var("RHIZOME_EXPECT_COLOR") {
+            assert_eq!(
+                Style::for_stream(false).color_enabled().to_string(),
+                expected
+            );
+            assert_eq!(
+                Style::for_stream(true).color_enabled(),
+                std::env::var("FORCE_COLOR").is_ok_and(|v| !v.is_empty())
+                    || std::env::var("NO_COLOR").is_ok_and(|v| v.is_empty())
+            );
+        }
+    }
     #[test]
     fn no_color_and_non_terminal_suppress_ansi() {
         assert_eq!(Style::new(true, true).paint("name", "1;36"), "name");

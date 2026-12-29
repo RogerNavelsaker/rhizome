@@ -1,12 +1,45 @@
 use serde::Serialize;
 use std::io::IsTerminal;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
 pub enum OutputMode {
     Human,
     Json,
     Robot,
     Toon,
+}
+
+/// Shared output flags. Explicit robot and JSON flags take precedence over format.
+#[derive(Clone, Debug, Default, clap::Args)]
+pub struct OutputArgs {
+    #[arg(long)]
+    pub json: bool,
+    #[arg(long)]
+    pub robot: bool,
+    #[arg(long, value_enum)]
+    pub format: Option<OutputMode>,
+    #[arg(long)]
+    pub quiet: bool,
+}
+
+impl OutputArgs {
+    pub fn resolve(&self) -> OutputMode {
+        self.resolve_for_terminal(std::io::stdout().is_terminal())
+    }
+
+    pub fn resolve_for_terminal(&self, terminal: bool) -> OutputMode {
+        if self.robot {
+            OutputMode::Robot
+        } else if self.json {
+            OutputMode::Json
+        } else {
+            self.format.unwrap_or(if terminal {
+                OutputMode::Human
+            } else {
+                OutputMode::Json
+            })
+        }
+    }
 }
 
 impl OutputMode {
@@ -139,7 +172,7 @@ fn encode_toon(value: &serde_json::Value, depth: usize) -> String {
                             lines.push(format!(
                                 "{}- {}",
                                 "  ".repeat(depth + 1),
-                                encode_toon(item, depth + 2)
+                                encode_toon(item, depth + 2).trim_start()
                             ));
                         }
                     }
@@ -150,7 +183,13 @@ fn encode_toon(value: &serde_json::Value, depth: usize) -> String {
         }
         serde_json::Value::Array(items) => items
             .iter()
-            .map(|item| format!("{}- {}", "  ".repeat(depth), encode_toon(item, depth + 1)))
+            .map(|item| {
+                format!(
+                    "{}- {}",
+                    "  ".repeat(depth),
+                    encode_toon(item, depth + 1).trim_start()
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n"),
         _ => encode_scalar(value),
@@ -167,7 +206,7 @@ fn encode_envelope_field(key: &str, value: &serde_json::Value) -> String {
             items.len(),
             items
                 .iter()
-                .map(|item| format!("  - {}", encode_toon(item, 1)))
+                .map(|item| format!("  - {}", encode_toon(item, 2).trim_start()))
                 .collect::<Vec<_>>()
                 .join("\n")
         ),
@@ -192,9 +231,42 @@ pub enum ExitCode {
     NotFound = 3,
     Conflict = 4,
 }
+impl From<ExitCode> for std::process::ExitCode {
+    fn from(code: ExitCode) -> Self {
+        Self::from(code as u8)
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn typed_flags_and_nested_arrays() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            output: OutputArgs,
+        }
+        let flags =
+            Cli::try_parse_from(["test", "--format", "toon", "--json", "--robot", "--quiet"])
+                .unwrap()
+                .output;
+        assert_eq!(flags.resolve_for_terminal(true), OutputMode::Robot);
+        assert!(flags.quiet);
+        assert_eq!(
+            OutputArgs::default().resolve_for_terminal(false),
+            OutputMode::Json
+        );
+        assert_eq!(
+            Envelope::success(serde_json::json!({"items": [{"a": 1, "b": 2}]}))
+                .to_toon()
+                .unwrap(),
+            "ok: true\ndata:\n  items: [1]\n    - a: 1\n      b: 2\nerror: null"
+        );
+        for mode in [OutputMode::Json, OutputMode::Robot, OutputMode::Toon] {
+            assert!(Envelope::<()>::failure("bad", "no").serialize(mode).is_ok());
+        }
+    }
     #[test]
     fn stable_envelope() {
         assert_eq!(

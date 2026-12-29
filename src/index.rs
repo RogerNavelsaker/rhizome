@@ -77,18 +77,30 @@ pub async fn rebuild_with_schema_version(
 ) -> Result<Database, StoreError> {
     let path = db_path.as_ref();
     let _lock = index_lock(path)?;
-    rebuild_locked(path, sources, schema_version).await
+    rebuild_locked(path, sources, schema_version, true, |_| {
+        Box::pin(async { Ok(()) })
+    })
+    .await
 }
 
-async fn rebuild_locked(
+type BuildFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), StoreError>> + 'a>>;
+
+async fn rebuild_locked<F>(
     path: &Path,
     sources: &[Source],
     schema_version: u32,
-) -> Result<Database, StoreError> {
+    load_records: bool,
+    build: F,
+) -> Result<Database, StoreError>
+where
+    F: for<'a> FnOnce(&'a turso::Connection) -> BuildFuture<'a>,
+{
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let temp_file = NamedTempFile::new_in(parent)?;
     let temp_path = temp_file.into_temp_path();
+    let _sidecars = TempSidecars(temp_path.to_path_buf());
     let db = Builder::new_local(temp_path.to_string_lossy().as_ref())
         .build()
         .await?;
@@ -108,15 +120,17 @@ async fn rebuild_locked(
     let mut insert_state = tx.prepare("INSERT OR REPLACE INTO source_state (path,hash,mtime_ns,schema_version) VALUES (?1,?2,?3,?4)").await?;
     for src in sources {
         let state = source_state(&src.path)?;
-        let mut reader = crate::jsonl::open_jsonl(&src.path)?;
-        while let Some(record) = reader.read_next::<SourceRecord>()? {
-            insert_record
-                .execute((
-                    record.id.as_str(),
-                    record.content.as_str(),
-                    state.path.as_str(),
-                ))
-                .await?;
+        if load_records {
+            let mut reader = crate::jsonl::open_jsonl(&src.path)?;
+            while let Some(record) = reader.read_next::<SourceRecord>()? {
+                insert_record
+                    .execute((
+                        record.id.as_str(),
+                        record.content.as_str(),
+                        state.path.as_str(),
+                    ))
+                    .await?;
+            }
         }
         insert_state
             .execute((
@@ -128,6 +142,7 @@ async fn rebuild_locked(
             .await?;
     }
     tx.commit().await?;
+    build(&conn).await?;
     let mut checkpoint = conn.query("PRAGMA wal_checkpoint(TRUNCATE)", ()).await?;
     while checkpoint.next().await?.is_some() {}
     drop(insert_record);
@@ -138,6 +153,43 @@ async fn rebuild_locked(
         .persist(path)
         .map_err(|error| StoreError::Io(error.error))?;
     Ok(DbHandle::open(path).await?.database)
+}
+
+struct TempSidecars(PathBuf);
+impl Drop for TempSidecars {
+    fn drop(&mut self) {
+        for suffix in ["-wal", "-shm"] {
+            let mut path = self.0.as_os_str().to_os_string();
+            path.push(suffix);
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Rebuild atomically when sources or schema change, with additional custom tables.
+/// The callback runs against the temporary database before it replaces the old index.
+pub async fn rebuild_if_changed_with<F>(
+    db_path: impl AsRef<Path>,
+    sources: &[Source],
+    schema_version: u32,
+    build: F,
+) -> Result<(Database, bool), StoreError>
+where
+    F: for<'a> FnOnce(&'a turso::Connection) -> BuildFuture<'a>,
+{
+    let path = db_path.as_ref();
+    let _lock = index_lock(path)?;
+    if path.exists()
+        && sources_unchanged(path, sources, schema_version)
+            .await
+            .unwrap_or(false)
+    {
+        return Ok((DbHandle::open(path).await?.database, false));
+    }
+    Ok((
+        rebuild_locked(path, sources, schema_version, false, build).await?,
+        true,
+    ))
 }
 
 pub async fn rebuild_if_changed(
@@ -160,7 +212,13 @@ pub async fn rebuild_if_changed_with_schema_version(
     {
         return Ok((DbHandle::open(path).await?.database, false));
     }
-    Ok((rebuild_locked(path, sources, schema_version).await?, true))
+    Ok((
+        rebuild_locked(path, sources, schema_version, true, |_| {
+            Box::pin(async { Ok(()) })
+        })
+        .await?,
+        true,
+    ))
 }
 fn index_lock(path: &Path) -> Result<FileLock, StoreError> {
     Ok(FileLock::acquire(
@@ -224,6 +282,30 @@ mod tests {
             source_state(path).unwrap().hash,
             blake3::hash(b"abc").to_hex().to_string()
         );
+    }
+    #[tokio::test]
+    async fn custom_tables_and_sidecars() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("index.db");
+        let (database, rebuilt) = rebuild_if_changed_with(&db, &[], 1, |conn| {
+            Box::pin(async move {
+                conn.execute("CREATE TABLE custom (name TEXT)", ()).await?;
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+        assert!(rebuilt);
+        database
+            .connect()
+            .unwrap()
+            .query("SELECT * FROM custom", ())
+            .await
+            .unwrap();
+        assert!(!std::fs::read_dir(dir.path()).unwrap().any(|entry| {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            name.starts_with(".tmp") && (name.ends_with("-wal") || name.ends_with("-shm"))
+        }));
     }
     #[tokio::test]
     async fn rebuilds_and_detects_changes() {
