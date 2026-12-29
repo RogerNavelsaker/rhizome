@@ -3,18 +3,17 @@ use std::io::IsTerminal;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
 pub enum OutputMode {
-    #[value(alias = "table")]
+    #[value(name = "table")]
     Human,
     Json,
+    #[value(skip)]
     Robot,
     Toon,
 }
 
-/// Shared output flags. Explicit robot and JSON flags take precedence over format.
+/// Shared output flags. Explicit robot flag takes precedence over format.
 #[derive(Clone, Debug, Default, clap::Args)]
 pub struct OutputArgs {
-    #[arg(long, help = "Deprecated: use --format json")]
-    pub json: bool,
     #[arg(
         long,
         help = "Non-interactive machine mode override (suppresses interactive behavior, forces machine output)"
@@ -34,8 +33,6 @@ impl OutputArgs {
     pub fn resolve_for_terminal(&self, terminal: bool) -> OutputMode {
         if self.robot {
             OutputMode::Robot
-        } else if self.json {
-            OutputMode::Json
         } else if let Some(format) = self.format {
             format
         } else if let Some(env_mode) = output_mode_from_env() {
@@ -64,7 +61,6 @@ impl OutputMode {
         while index < args.len() {
             match args[index].as_str() {
                 "--robot" => return Ok(Self::Robot),
-                "--json" => return Ok(Self::Json),
                 "--format" => {
                     index += 1;
                     let value = args
@@ -107,9 +103,8 @@ fn output_mode_from_env() -> Option<OutputMode> {
 
 fn parse_output_mode(value: &str) -> Result<OutputMode, String> {
     match value {
-        "human" | "table" => Ok(OutputMode::Human),
+        "table" => Ok(OutputMode::Human),
         "json" => Ok(OutputMode::Json),
-        "robot" => Ok(OutputMode::Robot),
         "toon" => Ok(OutputMode::Toon),
         _ => Err(format!("unknown output format: {value}")),
     }
@@ -264,10 +259,9 @@ mod tests {
             #[command(flatten)]
             output: OutputArgs,
         }
-        let flags =
-            Cli::try_parse_from(["test", "--format", "toon", "--json", "--robot", "--quiet"])
-                .unwrap()
-                .output;
+        let flags = Cli::try_parse_from(["test", "--format", "toon", "--robot", "--quiet"])
+            .unwrap()
+            .output;
         assert_eq!(flags.resolve_for_terminal(true), OutputMode::Robot);
         assert!(flags.quiet);
         assert_eq!(
@@ -337,16 +331,12 @@ mod tests {
             OutputMode::Robot
         );
         assert_eq!(
-            OutputMode::resolve(["--json"], true).unwrap(),
-            OutputMode::Json
-        );
-        assert_eq!(
             OutputMode::resolve(["--format", "toon"], true).unwrap(),
             OutputMode::Toon
         );
         assert_eq!(
-            OutputMode::resolve(["--format=human"], false).unwrap(),
-            OutputMode::Human
+            OutputMode::resolve(["--format", "json"], true).unwrap(),
+            OutputMode::Json
         );
         assert_eq!(
             OutputMode::resolve(["--format", "table"], false).unwrap(),
@@ -356,13 +346,15 @@ mod tests {
             OutputMode::resolve(["--format=table"], false).unwrap(),
             OutputMode::Human
         );
+        assert!(OutputMode::resolve(["--format=human"], false).is_err());
+        assert!(OutputMode::resolve(["--format", "robot"], false).is_err());
         assert!(OutputMode::resolve(["--format"], true).is_err());
     }
 
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
-    fn clap_parses_format_table_alias() {
+    fn clap_parses_allowed_formats_and_rejects_removed_flags() {
         use clap::Parser;
         #[derive(clap::Parser)]
         struct Cli {
@@ -380,6 +372,23 @@ mod tests {
             .unwrap()
             .output;
         assert_eq!(flags_eq.format, Some(OutputMode::Human));
+
+        let flags_json = Cli::try_parse_from(["test", "--format", "json"])
+            .unwrap()
+            .output;
+        assert_eq!(flags_json.format, Some(OutputMode::Json));
+
+        let flags_toon = Cli::try_parse_from(["test", "--format", "toon"])
+            .unwrap()
+            .output;
+        assert_eq!(flags_toon.format, Some(OutputMode::Toon));
+
+        let flags_robot = Cli::try_parse_from(["test", "--robot"]).unwrap().output;
+        assert_eq!(flags_robot.resolve_for_terminal(true), OutputMode::Robot);
+
+        assert!(Cli::try_parse_from(["test", "--format", "human"]).is_err());
+        assert!(Cli::try_parse_from(["test", "--format", "robot"]).is_err());
+        assert!(Cli::try_parse_from(["test", "--json"]).is_err());
     }
 
     #[test]
@@ -398,10 +407,27 @@ mod tests {
             OutputMode::Toon
         );
 
-        // "table" in env var resolves to Human
+        // "table" and "json" in env var resolve to Human and Json
         unsafe { std::env::set_var("RHIZOME_OUTPUT", "table") };
         assert_eq!(
             OutputArgs::default().resolve_for_terminal(false),
+            OutputMode::Human
+        );
+        unsafe { std::env::set_var("RHIZOME_OUTPUT", "json") };
+        assert_eq!(
+            OutputArgs::default().resolve_for_terminal(true),
+            OutputMode::Json
+        );
+
+        // "human" and "robot" in env var are rejected (fall back to TTY/piped default)
+        unsafe { std::env::set_var("RHIZOME_OUTPUT", "human") };
+        assert_eq!(
+            OutputArgs::default().resolve_for_terminal(false),
+            OutputMode::Json
+        );
+        unsafe { std::env::set_var("RHIZOME_OUTPUT", "robot") };
+        assert_eq!(
+            OutputArgs::default().resolve_for_terminal(true),
             OutputMode::Human
         );
 
@@ -418,11 +444,7 @@ mod tests {
         };
         assert_eq!(with_robot.resolve_for_terminal(true), OutputMode::Robot);
         assert_eq!(
-            OutputMode::resolve(["--json"], true).unwrap(),
-            OutputMode::Json
-        );
-        assert_eq!(
-            OutputMode::resolve(["--format", "human"], false).unwrap(),
+            OutputMode::resolve(["--format", "table"], false).unwrap(),
             OutputMode::Human
         );
 
