@@ -1,6 +1,5 @@
-use fs2::FileExt;
 use std::{
-    fs::{File, OpenOptions},
+    fs::{File, OpenOptions, TryLockError},
     path::Path,
     thread,
     time::{Duration, Instant},
@@ -41,12 +40,12 @@ impl FileLock {
         let deadline = Instant::now() + timeout;
         loop {
             let result = match mode {
-                LockMode::Shared => FileExt::try_lock_shared(&file),
-                LockMode::Exclusive => FileExt::try_lock_exclusive(&file),
+                LockMode::Shared => file.try_lock_shared(),
+                LockMode::Exclusive => file.try_lock(),
             };
             match result {
                 Ok(()) => return Ok(Self { file }),
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                Err(TryLockError::WouldBlock) => {
                     if Instant::now() >= deadline {
                         return Err(LockError::TimedOut);
                     }
@@ -55,7 +54,7 @@ impl FileLock {
                             .min(deadline.saturating_duration_since(Instant::now())),
                     );
                 }
-                Err(error) => return Err(LockError::Io(error)),
+                Err(TryLockError::Error(error)) => return Err(LockError::Io(error)),
             }
         }
     }
@@ -63,7 +62,7 @@ impl FileLock {
 
 impl Drop for FileLock {
     fn drop(&mut self) {
-        let _ = FileExt::unlock(&self.file);
+        let _ = self.file.unlock();
     }
 }
 

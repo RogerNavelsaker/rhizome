@@ -1,4 +1,5 @@
 //! Shared primitives for git-native JSONL/Markdown and Turso-backed CLI tools.
+pub mod capabilities;
 pub mod completions;
 pub mod doctor;
 #[cfg(feature = "turso")]
