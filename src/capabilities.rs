@@ -35,25 +35,8 @@ pub fn from_clap(tool: impl Into<String>, cmd: &clap::Command) -> CapabilitySche
     let mut cmd = cmd.clone();
     cmd.build();
 
-    let commands = cmd
-        .get_subcommands()
-        .filter(|sub| !sub.is_hide_set() && sub.get_name() != "help")
-        .map(|sub| {
-            let arguments = sub
-                .get_arguments()
-                .filter(|arg| !arg.is_hide_set() && arg.get_id() != "help" && arg.get_id() != "version")
-                .map(|arg| ArgumentCapability {
-                    name: arg.get_id().to_string(),
-                    long: arg.get_long().map(str::to_owned),
-                    required: arg.is_required_set(),
-                })
-                .collect();
-            CommandCapability {
-                name: sub.get_name().to_owned(),
-                arguments,
-            }
-        })
-        .collect();
+    let mut commands = Vec::new();
+    collect_commands(&cmd, None, &mut commands);
 
     CapabilitySchema {
         schema_version: 1,
@@ -67,6 +50,47 @@ pub fn from_clap(tool: impl Into<String>, cmd: &clap::Command) -> CapabilitySche
         ],
         commands,
         extras: None,
+    }
+}
+
+fn collect_commands(
+    cmd: &clap::Command,
+    prefix: Option<&str>,
+    out: &mut Vec<CommandCapability>,
+) {
+    for sub in cmd
+        .get_subcommands()
+        .filter(|sub| !sub.is_hide_set() && sub.get_name() != "help")
+    {
+        let full_name = match prefix {
+            Some(p) => format!("{p} {}", sub.get_name()),
+            None => sub.get_name().to_owned(),
+        };
+        let has_nested = sub
+            .get_subcommands()
+            .any(|nested| !nested.is_hide_set() && nested.get_name() != "help");
+        if has_nested {
+            collect_commands(sub, Some(&full_name), out);
+        } else {
+            let arguments = sub
+                .get_arguments()
+                .filter(|arg| {
+                    !arg.is_hide_set()
+                        && !arg.is_global_set()
+                        && arg.get_id() != "help"
+                        && arg.get_id() != "version"
+                })
+                .map(|arg| ArgumentCapability {
+                    name: arg.get_id().to_string(),
+                    long: arg.get_long().map(str::to_owned),
+                    required: arg.is_required_set(),
+                })
+                .collect();
+            out.push(CommandCapability {
+                name: full_name,
+                arguments,
+            });
+        }
     }
 }
 
@@ -184,5 +208,45 @@ mod tests {
         let toon = format_capabilities(&schema, OutputMode::Toon).unwrap();
         assert!(toon.contains("seeds"));
         assert!(toon.contains("schema_version"));
+    }
+
+    #[test]
+    fn from_clap_recurses_nested_subcommands_and_filters_global_flags() {
+        let cmd = Command::new("canopy")
+            .arg(Arg::new("robot").long("robot").global(true))
+            .arg(Arg::new("format").long("format").global(true))
+            .arg(Arg::new("quiet").long("quiet").global(true))
+            .subcommand(
+                Command::new("todo")
+                    .subcommand(
+                        Command::new("add")
+                            .arg(Arg::new("title").required(true))
+                            .arg(Arg::new("tag").long("tag")),
+                    )
+                    .subcommand(Command::new("list")),
+            )
+            .subcommand(Command::new("status"));
+
+        let schema = from_clap("canopy", &cmd);
+        let names: Vec<&str> = schema.commands.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["todo add", "todo list", "status"]);
+
+        assert_eq!(
+            schema.commands[0].arguments,
+            vec![
+                ArgumentCapability {
+                    name: "title".to_owned(),
+                    long: None,
+                    required: true,
+                },
+                ArgumentCapability {
+                    name: "tag".to_owned(),
+                    long: Some("tag".to_owned()),
+                    required: false,
+                },
+            ]
+        );
+        assert!(schema.commands[1].arguments.is_empty());
+        assert!(schema.commands[2].arguments.is_empty());
     }
 }

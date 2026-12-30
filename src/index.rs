@@ -80,6 +80,7 @@ pub async fn rebuild_with_schema_version(
     schema_version: u32,
 ) -> Result<Database, StoreError> {
     let path = db_path.as_ref();
+    ensure_parent_dir(path)?;
     let _lock = index_lock(path)?;
     rebuild_locked(path, sources, schema_version, true, |_| {
         Box::pin(async { Ok(()) })
@@ -100,8 +101,7 @@ async fn rebuild_locked<F>(
 where
     F: for<'a> FnOnce(&'a turso::Connection) -> BuildFuture<'a>,
 {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
+    let parent = ensure_parent_dir(path)?;
     let temp_file = NamedTempFile::new_in(parent)?;
     let temp_path = temp_file.into_temp_path();
     let _sidecars = TempSidecars(temp_path.to_path_buf());
@@ -190,6 +190,7 @@ where
     F: for<'a> FnOnce(&'a turso::Connection) -> BuildFuture<'a>,
 {
     let path = db_path.as_ref();
+    ensure_parent_dir(path)?;
     let _lock = index_lock(path)?;
     if path.exists()
         && sources_unchanged(path, sources, schema_version)
@@ -216,6 +217,7 @@ pub async fn rebuild_if_changed_with_schema_version(
     schema_version: u32,
 ) -> Result<(Database, bool), StoreError> {
     let path = db_path.as_ref();
+    ensure_parent_dir(path)?;
     let _lock = index_lock(path)?;
     if path.exists()
         && sources_unchanged(path, sources, schema_version)
@@ -232,6 +234,15 @@ pub async fn rebuild_if_changed_with_schema_version(
         true,
     ))
 }
+fn ensure_parent_dir(path: &Path) -> Result<&Path, StoreError> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    Ok(parent)
+}
+
 fn index_lock(path: &Path) -> Result<FileLock, StoreError> {
     let mut lock_path = path.as_os_str().to_os_string();
     lock_path.push(".lock");
@@ -467,6 +478,43 @@ mod tests {
                 .get::<String>(0)
                 .unwrap(),
             "fresh"
+        );
+    }
+
+    #[tokio::test]
+    async fn rebuild_creates_missing_parent_dirs_and_normalizes_bare_filename() {
+        assert_eq!(
+            ensure_parent_dir(Path::new("index.db")).unwrap(),
+            Path::new(".")
+        );
+
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("source.jsonl");
+        crate::jsonl::atomic_write_jsonl(
+            &src,
+            &[SourceRecord {
+                id: "1".into(),
+                content: "nested".into(),
+            }],
+        )
+        .unwrap();
+
+        let nested_db = dir.path().join("nested/dir/index.db");
+        let database = rebuild(&nested_db, &[Source { path: src }]).await.unwrap();
+        assert!(nested_db.exists());
+        let conn = database.connect().unwrap();
+        let mut rows = conn
+            .query("SELECT content FROM records WHERE id=?1", ("1",))
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.next()
+                .await
+                .unwrap()
+                .unwrap()
+                .get::<String>(0)
+                .unwrap(),
+            "nested"
         );
     }
 }

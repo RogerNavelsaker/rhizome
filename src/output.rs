@@ -117,6 +117,35 @@ impl ErrorCode {
     }
 }
 
+pub fn apply_global_output_flags(mut cmd: clap::Command) -> clap::Command {
+    for id in ["robot", "format", "quiet"] {
+        if cmd.get_arguments().any(|arg| arg.get_id() == id) {
+            cmd = cmd.mut_arg(id, |arg| arg.global(true));
+        }
+    }
+    cmd
+}
+
+pub fn emit_success<T: Serialize>(
+    mode: OutputMode,
+    value: &T,
+    quiet: bool,
+) -> serde_json::Result<()> {
+    if quiet {
+        return Ok(());
+    }
+    match mode {
+        OutputMode::Json | OutputMode::Robot | OutputMode::Toon => {
+            let serialized = Envelope::success(value).serialize(mode)?;
+            println!("{serialized}");
+        }
+        OutputMode::Table => {
+            println!("{}", serde_json::to_string_pretty(value)?);
+        }
+    }
+    Ok(())
+}
+
 pub fn emit_failure(
     mode: OutputMode,
     code: ErrorCode,
