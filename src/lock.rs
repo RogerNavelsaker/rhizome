@@ -20,12 +20,23 @@ pub enum LockError {
     TimedOut,
 }
 
+pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+
 #[derive(Debug)]
 pub struct FileLock {
     file: File,
 }
 
 impl FileLock {
+    pub fn for_store(
+        root: &Path,
+        name: &str,
+        mode: LockMode,
+        timeout: Duration,
+    ) -> Result<Self, LockError> {
+        Self::acquire(root.join(format!("{name}.lock")), mode, timeout)
+    }
+
     pub fn acquire(
         path: impl AsRef<Path>,
         mode: LockMode,

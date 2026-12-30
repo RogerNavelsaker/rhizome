@@ -150,16 +150,49 @@ fn visible_width(text: &str) -> usize {
     width
 }
 
+fn sanitize_cell(cell: &str) -> String {
+    let mut out = String::with_capacity(cell.len());
+    let mut chars = cell.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x1b' => {
+                if chars.peek() == Some(&'[') {
+                    out.push(c);
+                    out.push(chars.next().unwrap());
+                    while let Some(&next) = chars.peek() {
+                        out.push(chars.next().unwrap());
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+            }
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 pub fn table(headers: &[&str], rows: &[Vec<String>]) -> String {
     if headers.is_empty() {
         return String::new();
     }
-    let widths: Vec<usize> = (0..headers.len())
+    let clean_headers: Vec<String> = headers.iter().map(|h| sanitize_cell(h)).collect();
+    let clean_rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| row.iter().map(|cell| sanitize_cell(cell)).collect())
+        .collect();
+    let widths: Vec<usize> = (0..clean_headers.len())
         .map(|column| {
-            rows.iter()
+            clean_rows
+                .iter()
                 .filter_map(|row| row.get(column))
                 .map(|cell| visible_width(cell))
-                .chain(std::iter::once(visible_width(headers[column])))
+                .chain(std::iter::once(visible_width(&clean_headers[column])))
                 .max()
                 .unwrap_or(0)
         })
@@ -181,9 +214,7 @@ pub fn table(headers: &[&str], rows: &[Vec<String>]) -> String {
             .trim_end()
             .to_owned()
     };
-    let mut lines = vec![render_row(
-        &headers.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
-    )];
+    let mut lines = vec![render_row(&clean_headers)];
     lines.push(
         widths
             .iter()
@@ -191,7 +222,7 @@ pub fn table(headers: &[&str], rows: &[Vec<String>]) -> String {
             .collect::<Vec<_>>()
             .join("  "),
     );
-    lines.extend(rows.iter().map(|row| render_row(row)));
+    lines.extend(clean_rows.iter().map(|row| render_row(row)));
     lines.join("\n")
 }
 
@@ -347,6 +378,21 @@ mod tests {
         assert_eq!(
             json_error("missing", "not found").unwrap(),
             r#"{"ok":false,"data":null,"error":{"code":"missing","message":"not found"}}"#
+        );
+    }
+
+    #[test]
+    fn table_sanitizes_control_chars_and_ansi_sequences() {
+        let rendered = table(
+            &["ID", "Note"],
+            &[vec![
+                "1".into(),
+                "a\nb\rc\td\x1b[31mred\x1b[0m\x07".into(),
+            ]],
+        );
+        assert_eq!(
+            rendered,
+            "ID  Note\n──  ─────────────\n1   a\\nb\\rc\\td\x1b[31mred\x1b[0m"
         );
     }
 }

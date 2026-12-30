@@ -43,34 +43,47 @@ impl StoreRef {
             ("truffle", ".truffle"),
             ("mycelium", ".mycelium"),
         ];
+        let start = start.as_ref();
+        let boundary = git_toplevel_boundary(start);
         STORES
             .iter()
-            .filter_map(|(name, marker)| Self::discover(start.as_ref(), *name, *marker))
+            .filter_map(|(name, marker)| {
+                find_store_root_with_boundary(start, marker, boundary.as_ref()).map(|root| Self {
+                    name: (*name).into(),
+                    root,
+                    marker: (*marker).into(),
+                })
+            })
             .collect()
     }
 }
 
-/// Finds the nearest ancestor containing the requested store marker directory.
-pub fn find_store_root(start: &Path, marker: &str) -> Option<PathBuf> {
-    let existing = start.ancestors().find(|path| path.is_dir());
-    let boundary = existing.and_then(|path| {
-        let output = std::process::Command::new("git")
-            .arg("-C")
-            .arg(path)
-            .args(["rev-parse", "--show-toplevel"])
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let root = String::from_utf8(output.stdout).ok()?;
-        std::fs::canonicalize(root.trim()).ok()
-    });
-    if let Some(boundary) = boundary {
-        let start = std::fs::canonicalize(existing?).ok()?;
-        return start
+fn git_toplevel_boundary(start: &Path) -> Option<(PathBuf, PathBuf)> {
+    let existing = start.ancestors().find(|path| path.is_dir())?;
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(existing)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let root = String::from_utf8(output.stdout).ok()?;
+    let boundary = std::fs::canonicalize(root.trim()).ok()?;
+    let canonical_start = std::fs::canonicalize(existing).ok()?;
+    Some((canonical_start, boundary))
+}
+
+fn find_store_root_with_boundary(
+    start: &Path,
+    marker: &str,
+    boundary: Option<&(PathBuf, PathBuf)>,
+) -> Option<PathBuf> {
+    if let Some((canonical_start, boundary)) = boundary {
+        return canonical_start
             .ancestors()
-            .take_while(|path| path.starts_with(&boundary))
+            .take_while(|path| path.starts_with(boundary))
             .find(|path| path.join(marker).is_dir())
             .map(Path::to_path_buf);
     }
@@ -78,6 +91,12 @@ pub fn find_store_root(start: &Path, marker: &str) -> Option<PathBuf> {
         .ancestors()
         .find(|path| path.join(marker).is_dir())
         .map(Path::to_path_buf)
+}
+
+/// Finds the nearest ancestor containing the requested store marker directory.
+pub fn find_store_root(start: &Path, marker: &str) -> Option<PathBuf> {
+    let boundary = git_toplevel_boundary(start);
+    find_store_root_with_boundary(start, marker, boundary.as_ref())
 }
 
 #[cfg(test)]
@@ -138,17 +157,18 @@ mod tests {
     }
     #[test]
     fn finds_store_root_in_parent() {
-        let base = std::env::temp_dir().join(format!("rhizome-root-{}", std::process::id()));
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
         let nested = base.join("a/b");
-        std::fs::create_dir_all(nested.join("..")).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
         std::fs::create_dir_all(base.join(".seeds")).unwrap();
-        assert_eq!(find_store_root(&nested, ".seeds"), Some(base.clone()));
-        let _ = std::fs::remove_dir_all(base);
+        assert_eq!(find_store_root(&nested, ".seeds"), Some(base));
     }
 
     #[test]
     fn discovers_all_suite_stores() {
-        let base = std::env::temp_dir().join(format!("rhizome-stores-{}", std::process::id()));
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
         let nested = base.join("child");
         std::fs::create_dir_all(&nested).unwrap();
         for marker in [
@@ -165,6 +185,5 @@ mod tests {
         let stores = StoreRef::discover_all(&nested);
         assert_eq!(stores.len(), 7);
         assert!(stores.iter().all(|store| store.root == base));
-        let _ = std::fs::remove_dir_all(base);
     }
 }
