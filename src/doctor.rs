@@ -5,7 +5,7 @@ use crate::{
 };
 use std::path::{Path, PathBuf};
 #[cfg(feature = "turso")]
-use std::{fs, time::Duration};
+use std::time::Duration;
 use thiserror::Error;
 #[cfg(feature = "turso")]
 use turso::Builder;
@@ -40,24 +40,25 @@ pub async fn doctor(
     let root = store_root.as_ref();
     let root_exists = root.is_dir();
     let lock_writable = if root_exists {
-        let lock = FileLock::acquire(lock_path, LockMode::Exclusive, Duration::from_millis(100))?;
-        drop(lock);
-        true
+        match FileLock::acquire(lock_path, LockMode::Exclusive, Duration::from_millis(100)) {
+            Ok(lock) => {
+                drop(lock);
+                true
+            }
+            Err(crate::lock::LockError::TimedOut) => false,
+            Err(error) => return Err(error.into()),
+        }
     } else {
         false
     };
     let index = index_path.as_ref();
-    let mut index_fresh = index.exists();
+    let mut index_fresh = false;
     let mut schema_version = None;
-    if index_fresh {
-        let index_time = fs::metadata(index)?.modified()?;
-        for source in sources {
-            if fs::metadata(&source.path)?.modified()? > index_time {
-                index_fresh = false;
-            }
-        }
+    if index.exists() {
         schema_version = read_schema_version(index).await.unwrap_or(None);
-        index_fresh &= schema_version == Some(expected_schema);
+        index_fresh = crate::index::sources_unchanged(index, sources, expected_schema)
+            .await
+            .unwrap_or(false);
     }
     Ok(DoctorReport {
         store_root_exists: root_exists,
@@ -134,5 +135,93 @@ mod tests {
         .unwrap();
         assert!(report.store_root_exists && report.lock_writable && report.index_fresh);
         assert_eq!(report.schema_version, Some(1));
+    }
+
+    #[tokio::test]
+    async fn locked_out_reports_lock_not_writable() {
+        let dir = tempdir().unwrap();
+        let lock_path = default_lock_path(dir.path());
+        let _held =
+            FileLock::acquire(&lock_path, LockMode::Exclusive, Duration::from_secs(1)).unwrap();
+        let report = doctor(dir.path(), &lock_path, dir.path().join("index.db"), &[], 1)
+            .await
+            .unwrap();
+        assert!(report.store_root_exists);
+        assert!(!report.lock_writable);
+    }
+
+    #[tokio::test]
+    async fn missing_source_reports_stale_index() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("source.jsonl");
+        let index = dir.path().join("index.db");
+        crate::jsonl::atomic_write_jsonl(
+            &source,
+            &[SourceRecord {
+                id: "x".into(),
+                content: "y".into(),
+            }],
+        )
+        .unwrap();
+        rebuild(
+            &index,
+            &[Source {
+                path: source.clone(),
+            }],
+        )
+        .await
+        .unwrap();
+        std::fs::remove_file(&source).unwrap();
+        let report = doctor(
+            dir.path(),
+            default_lock_path(dir.path()),
+            &index,
+            &[Source { path: source }],
+            1,
+        )
+        .await
+        .unwrap();
+        assert!(!report.index_fresh);
+    }
+
+    #[tokio::test]
+    async fn modified_source_reports_stale_index() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("source.jsonl");
+        let index = dir.path().join("index.db");
+        crate::jsonl::atomic_write_jsonl(
+            &source,
+            &[SourceRecord {
+                id: "x".into(),
+                content: "y".into(),
+            }],
+        )
+        .unwrap();
+        rebuild(
+            &index,
+            &[Source {
+                path: source.clone(),
+            }],
+        )
+        .await
+        .unwrap();
+        crate::jsonl::atomic_write_jsonl(
+            &source,
+            &[SourceRecord {
+                id: "x".into(),
+                content: "changed".into(),
+            }],
+        )
+        .unwrap();
+        let report = doctor(
+            dir.path(),
+            default_lock_path(dir.path()),
+            &index,
+            &[Source { path: source }],
+            1,
+        )
+        .await
+        .unwrap();
+        assert!(!report.index_fresh);
     }
 }

@@ -51,15 +51,19 @@ impl DbHandle {
 pub fn source_state(path: impl AsRef<Path>) -> Result<SourceState, StoreError> {
     let p = path.as_ref();
     let bytes = fs::read(p)?;
-    let meta = fs::metadata(p)?;
+    source_state_from_bytes(p, &bytes)
+}
+
+fn source_state_from_bytes(path: &Path, bytes: &[u8]) -> Result<SourceState, StoreError> {
+    let meta = fs::metadata(path)?;
     let mtime_ns = meta
         .modified()?
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
     Ok(SourceState {
-        path: p.to_string_lossy().into_owned(),
-        hash: blake3::hash(&bytes).to_hex().to_string(),
+        path: path.to_string_lossy().into_owned(),
+        hash: blake3::hash(bytes).to_hex().to_string(),
         mtime_ns,
     })
 }
@@ -119,9 +123,12 @@ where
         .await?;
     let mut insert_state = tx.prepare("INSERT OR REPLACE INTO source_state (path,hash,mtime_ns,schema_version) VALUES (?1,?2,?3,?4)").await?;
     for src in sources {
-        let state = source_state(&src.path)?;
+        let bytes = fs::read(&src.path)?;
+        let state = source_state_from_bytes(&src.path, &bytes)?;
         if load_records {
-            let mut reader = crate::jsonl::open_jsonl(&src.path)?;
+            let mut reader = crate::jsonl::JsonlReader::new(std::io::BufReader::new(
+                std::io::Cursor::new(&bytes),
+            ));
             while let Some(record) = reader.read_next::<SourceRecord>()? {
                 insert_record
                     .execute((
@@ -149,20 +156,25 @@ where
     drop(insert_state);
     drop(conn);
     drop(db);
+    remove_sidecars(path);
     temp_path
         .persist(path)
         .map_err(|error| StoreError::Io(error.error))?;
     Ok(DbHandle::open(path).await?.database)
 }
 
+fn remove_sidecars(path: &Path) {
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let _ = fs::remove_file(sidecar);
+    }
+}
+
 struct TempSidecars(PathBuf);
 impl Drop for TempSidecars {
     fn drop(&mut self) {
-        for suffix in ["-wal", "-shm"] {
-            let mut path = self.0.as_os_str().to_os_string();
-            path.push(suffix);
-            let _ = fs::remove_file(path);
-        }
+        remove_sidecars(&self.0);
     }
 }
 
@@ -221,13 +233,15 @@ pub async fn rebuild_if_changed_with_schema_version(
     ))
 }
 fn index_lock(path: &Path) -> Result<FileLock, StoreError> {
+    let mut lock_path = path.as_os_str().to_os_string();
+    lock_path.push(".lock");
     Ok(FileLock::acquire(
-        path.with_extension("lock"),
+        PathBuf::from(lock_path),
         LockMode::Exclusive,
         std::time::Duration::from_secs(30),
     )?)
 }
-async fn sources_unchanged(
+pub(crate) async fn sources_unchanged(
     path: &Path,
     sources: &[Source],
     schema_version: u32,
@@ -235,20 +249,13 @@ async fn sources_unchanged(
     let db = DbHandle::open(path).await?;
     let conn = db.connect()?;
     let mut rows = conn
-        .query(
-            "SELECT path, hash, mtime_ns, schema_version FROM source_state",
-            (),
-        )
+        .query("SELECT path, hash, schema_version FROM source_state", ())
         .await?;
     let mut stored = std::collections::HashMap::new();
     while let Some(row) = rows.next().await? {
         stored.insert(
             row.get::<String>(0)?,
-            (
-                row.get::<String>(1)?,
-                row.get::<String>(2)?,
-                row.get::<i64>(3)?,
-            ),
+            (row.get::<String>(1)?, row.get::<i64>(2)?),
         );
     }
     if stored.len() != sources.len() {
@@ -256,13 +263,7 @@ async fn sources_unchanged(
     }
     for source in sources {
         let state = source_state(&source.path)?;
-        if stored.get(&state.path)
-            != Some(&(
-                state.hash,
-                state.mtime_ns.to_string(),
-                i64::from(schema_version),
-            ))
-        {
+        if stored.get(&state.path) != Some(&(state.hash, i64::from(schema_version))) {
             return Ok(false);
         }
     }
@@ -421,6 +422,51 @@ mod tests {
                 .await
                 .unwrap()
                 .1
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_wal_sidecar_does_not_corrupt_rebuilt_db() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("source.jsonl");
+        let db = dir.path().join("index.db");
+        crate::jsonl::atomic_write_jsonl(
+            &src,
+            &[SourceRecord {
+                id: "1".into(),
+                content: "fresh".into(),
+            }],
+        )
+        .unwrap();
+        // Create stale WAL/SHM sidecar files with garbage bytes before rebuild.
+        let mut wal_path = db.as_os_str().to_os_string();
+        wal_path.push("-wal");
+        let mut shm_path = db.as_os_str().to_os_string();
+        shm_path.push("-shm");
+        fs::write(&wal_path, b"corrupt wal sidecar bytes").unwrap();
+        fs::write(&shm_path, b"corrupt shm sidecar bytes").unwrap();
+
+        let (database, rebuilt) =
+            rebuild_if_changed_with_schema_version(&db, &[Source { path: src }], 1)
+                .await
+                .unwrap();
+        assert!(rebuilt);
+        assert!(!Path::new(&wal_path).exists());
+        assert!(!Path::new(&shm_path).exists());
+
+        let conn = database.connect().unwrap();
+        let mut rows = conn
+            .query("SELECT content FROM records WHERE id=?1", ("1",))
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.next()
+                .await
+                .unwrap()
+                .unwrap()
+                .get::<String>(0)
+                .unwrap(),
+            "fresh"
         );
     }
 }

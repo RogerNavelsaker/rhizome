@@ -12,12 +12,18 @@ pub enum StoreError {
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
     #[error("JSON error: {0}")]
-    Json(#[from] serde_json::Error),
+    Json(String),
     #[cfg(feature = "turso")]
     #[error("database error: {0}")]
     Database(#[from] turso::Error),
     #[error("lock error: {0}")]
     Lock(#[from] crate::lock::LockError),
+}
+
+impl From<serde_json::Error> for StoreError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Json(error.to_string())
+    }
 }
 
 pub fn atomic_write(path: impl AsRef<Path>, contents: &[u8]) -> Result<(), StoreError> {
@@ -71,12 +77,9 @@ impl<R: BufRead> JsonlReader<R> {
             if self.line.trim().is_empty() {
                 continue;
             }
-            return serde_json::from_str(&self.line).map(Some).map_err(|error| {
-                StoreError::Io(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("line {}: {error}", self.line_number),
-                ))
-            });
+            return serde_json::from_str(&self.line)
+                .map(Some)
+                .map_err(|error| StoreError::Json(format!("line {}: {error}", self.line_number)));
         }
     }
 }

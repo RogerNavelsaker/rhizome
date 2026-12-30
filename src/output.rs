@@ -96,6 +96,49 @@ fn parse_output_mode(value: &str) -> Result<OutputMode, String> {
         _ => Err(format!("unknown output format: {value}")),
     }
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ErrorCode {
+    Usage,
+    NotFound,
+    Conflict,
+    General,
+    CommandFailed,
+}
+
+impl ErrorCode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Usage => "usage",
+            Self::NotFound => "not_found",
+            Self::Conflict => "conflict",
+            Self::General => "error",
+            Self::CommandFailed => "command_failed",
+        }
+    }
+}
+
+pub fn emit_failure(
+    mode: OutputMode,
+    code: ErrorCode,
+    message: impl Into<String>,
+    quiet: bool,
+) -> serde_json::Result<()> {
+    if quiet {
+        return Ok(());
+    }
+    let message = message.into();
+    match mode {
+        OutputMode::Json | OutputMode::Robot | OutputMode::Toon => {
+            let serialized = Envelope::<()>::failure(code.as_str(), message).serialize(mode)?;
+            println!("{serialized}");
+        }
+        OutputMode::Table => {
+            eprintln!("{message}");
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Serialize)]
 pub struct Envelope<T> {
     pub ok: bool,
