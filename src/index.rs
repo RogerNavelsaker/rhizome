@@ -34,6 +34,7 @@ pub struct DbHandle {
 }
 impl DbHandle {
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        ensure_regular_index(path.as_ref())?;
         Ok(Self {
             database: Builder::new_local(path.as_ref().to_string_lossy().as_ref())
                 .build()
@@ -48,9 +49,30 @@ impl DbHandle {
     }
 }
 
+fn ensure_regular_index(path: &Path) -> Result<(), StoreError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.file_type().is_file() => {
+            Err(StoreError::Conflict)
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub fn source_state(path: impl AsRef<Path>) -> Result<SourceState, StoreError> {
     let p = path.as_ref();
-    let bytes = fs::read(p)?;
+    let bytes = match fs::read(p) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(SourceState {
+                path: p.to_string_lossy().into_owned(),
+                hash: "absent".into(),
+                mtime_ns: 0,
+            });
+        }
+        Err(error) => return Err(error.into()),
+    };
     source_state_from_bytes(p, &bytes)
 }
 
@@ -80,6 +102,7 @@ pub async fn rebuild_with_schema_version(
     schema_version: u32,
 ) -> Result<Database, StoreError> {
     let path = db_path.as_ref();
+    ensure_regular_index(path)?;
     ensure_parent_dir(path)?;
     let _lock = index_lock(path)?;
     rebuild_locked(path, sources, schema_version, true, |_| {
@@ -123,9 +146,20 @@ where
         .await?;
     let mut insert_state = tx.prepare("INSERT OR REPLACE INTO source_state (path,hash,mtime_ns,schema_version) VALUES (?1,?2,?3,?4)").await?;
     for src in sources {
-        let bytes = fs::read(&src.path)?;
-        let state = source_state_from_bytes(&src.path, &bytes)?;
-        if load_records {
+        let bytes = match fs::read(&src.path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        let state = match &bytes {
+            Some(bytes) => source_state_from_bytes(&src.path, bytes)?,
+            None => SourceState {
+                path: src.path.to_string_lossy().into_owned(),
+                hash: "absent".into(),
+                mtime_ns: 0,
+            },
+        };
+        if load_records && let Some(bytes) = bytes {
             let mut reader = crate::jsonl::JsonlReader::new(std::io::BufReader::new(
                 std::io::Cursor::new(&bytes),
             ));
@@ -190,6 +224,7 @@ where
     F: for<'a> FnOnce(&'a turso::Connection) -> BuildFuture<'a>,
 {
     let path = db_path.as_ref();
+    ensure_regular_index(path)?;
     ensure_parent_dir(path)?;
     let _lock = index_lock(path)?;
     if path.exists()
@@ -217,6 +252,7 @@ pub async fn rebuild_if_changed_with_schema_version(
     schema_version: u32,
 ) -> Result<(Database, bool), StoreError> {
     let path = db_path.as_ref();
+    ensure_regular_index(path)?;
     ensure_parent_dir(path)?;
     let _lock = index_lock(path)?;
     if path.exists()
@@ -246,7 +282,12 @@ fn ensure_parent_dir(path: &Path) -> Result<&Path, StoreError> {
 fn index_lock(path: &Path) -> Result<FileLock, StoreError> {
     let mut lock_path = path.as_os_str().to_os_string();
     lock_path.push(".lock");
-    Ok(FileLock::acquire(
+    let root = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    Ok(FileLock::acquire_nofollow(
+        root,
         PathBuf::from(lock_path),
         LockMode::Exclusive,
         std::time::Duration::from_secs(30),
@@ -294,6 +335,15 @@ mod tests {
             source_state(path).unwrap().hash,
             blake3::hash(b"abc").to_hex().to_string()
         );
+    }
+    #[test]
+    fn missing_source_has_absent_state() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("optional.jsonl");
+        let state = source_state(&path).unwrap();
+        assert_eq!(state.hash, "absent");
+        assert_eq!(state.mtime_ns, 0);
+        assert_eq!(state.path, path.to_string_lossy());
     }
     #[tokio::test]
     async fn custom_tables_and_sidecars() {
@@ -390,6 +440,29 @@ mod tests {
                 .unwrap()
                 .1
         );
+    }
+
+    #[tokio::test]
+    async fn missing_source_transitions_rebuild() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("optional.jsonl");
+        let db = dir.path().join("index.db");
+        let sources = [Source {
+            path: source.clone(),
+        }];
+        assert!(rebuild_if_changed(&db, &sources).await.unwrap().1);
+        assert!(!rebuild_if_changed(&db, &sources).await.unwrap().1);
+        crate::jsonl::atomic_write_jsonl(
+            &source,
+            &[SourceRecord {
+                id: "x".into(),
+                content: "present".into(),
+            }],
+        )
+        .unwrap();
+        assert!(rebuild_if_changed(&db, &sources).await.unwrap().1);
+        std::fs::remove_file(&source).unwrap();
+        assert!(rebuild_if_changed(&db, &sources).await.unwrap().1);
     }
 
     #[tokio::test]
