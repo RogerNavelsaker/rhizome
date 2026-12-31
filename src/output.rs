@@ -1,5 +1,5 @@
 use serde::Serialize;
-use std::io::IsTerminal;
+use std::io::{self, IsTerminal, Write};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
 pub enum OutputMode {
@@ -22,6 +22,8 @@ pub struct OutputArgs {
     pub format: Option<OutputMode>,
     #[arg(long)]
     pub quiet: bool,
+    #[arg(long = "stats", global = true)]
+    pub stats: bool,
 }
 
 impl OutputArgs {
@@ -143,12 +145,142 @@ pub fn std_error_code(error: &(dyn std::error::Error + 'static)) -> ErrorCode {
 }
 
 pub fn apply_global_output_flags(mut cmd: clap::Command) -> clap::Command {
-    for id in ["robot", "format", "quiet"] {
+    for id in ["robot", "format", "quiet", "stats"] {
         if cmd.get_arguments().any(|arg| arg.get_id() == id) {
             cmd = cmd.mut_arg(id, |arg| arg.global(true));
         }
     }
     cmd
+}
+
+/// Emits a success value and, when requested, compact JSON/TOON byte statistics.
+pub fn emit_with_stats<T: Serialize>(
+    mode: OutputMode,
+    value: &T,
+    quiet: bool,
+    stats: bool,
+) -> serde_json::Result<()> {
+    let stdout = io::stdout();
+    let stderr = io::stderr();
+    write_success_with_stats(
+        mode,
+        value,
+        quiet,
+        stats,
+        &mut stdout.lock(),
+        &mut stderr.lock(),
+    )
+}
+
+fn write_success_with_stats<T: Serialize>(
+    mode: OutputMode,
+    value: &T,
+    quiet: bool,
+    stats: bool,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> serde_json::Result<()> {
+    let envelope = Envelope::success(value);
+    if stats {
+        let json = envelope.to_json()?;
+        let toon = envelope.to_toon()?;
+        write_stats(json.as_bytes().len(), toon.as_bytes().len(), stderr)
+            .map_err(serde_json::Error::io)?;
+    }
+    if quiet {
+        return Ok(());
+    }
+    let serialized = match mode {
+        OutputMode::Table => serde_json::to_string_pretty(value)?,
+        OutputMode::Json | OutputMode::Robot | OutputMode::Toon => envelope.serialize(mode)?,
+    };
+    writeln!(stdout, "{serialized}").map_err(serde_json::Error::io)
+}
+
+/// Emits a stable failure envelope and returns its process exit code.
+pub fn emit_error_code(
+    mode: OutputMode,
+    code: ErrorCode,
+    message: &str,
+    quiet: bool,
+    stats: bool,
+) -> ExitCode {
+    let stdout = io::stdout();
+    let stderr = io::stderr();
+    let _ = write_error_with_stats(
+        mode,
+        code,
+        message,
+        quiet,
+        stats,
+        &mut stdout.lock(),
+        &mut stderr.lock(),
+    );
+    code.into()
+}
+
+fn write_error_with_stats(
+    mode: OutputMode,
+    code: ErrorCode,
+    message: &str,
+    quiet: bool,
+    stats: bool,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> serde_json::Result<ExitCode> {
+    let envelope = Envelope::<()>::failure(code.as_str(), message);
+    if stats {
+        let json = envelope.to_json()?;
+        let toon = envelope.to_toon()?;
+        write_stats(json.as_bytes().len(), toon.as_bytes().len(), stderr)
+            .map_err(serde_json::Error::io)?;
+    }
+    let exit_code = code.into();
+    if quiet {
+        return Ok(exit_code);
+    }
+    match mode {
+        OutputMode::Json | OutputMode::Robot | OutputMode::Toon => {
+            let serialized = envelope.serialize(mode)?;
+            writeln!(stdout, "{serialized}").map_err(serde_json::Error::io)?;
+        }
+        OutputMode::Table => {
+            writeln!(stderr, "{message}").map_err(serde_json::Error::io)?;
+        }
+    }
+    Ok(exit_code)
+}
+
+fn write_stats(json_bytes: usize, toon_bytes: usize, stderr: &mut impl Write) -> io::Result<()> {
+    let json_bytes = json_bytes as i128;
+    let toon_bytes = toon_bytes as i128;
+    let saved = json_bytes - toon_bytes;
+    let pct = if json_bytes == 0 {
+        0
+    } else {
+        (2 * saved * 100 + if saved >= 0 { json_bytes } else { -json_bytes }) / (2 * json_bytes)
+    };
+    writeln!(
+        stderr,
+        "stats: json={json_bytes}B toon={toon_bytes}B saved={saved}B ({pct}%)"
+    )
+}
+
+impl From<ErrorCode> for ExitCode {
+    fn from(code: ErrorCode) -> Self {
+        match code {
+            ErrorCode::Usage => Self::Usage,
+            ErrorCode::NotFound => Self::NotFound,
+            ErrorCode::Conflict => Self::Conflict,
+            ErrorCode::General | ErrorCode::CommandFailed => Self::General,
+        }
+    }
+}
+
+impl From<ErrorCode> for std::process::ExitCode {
+    fn from(code: ErrorCode) -> Self {
+        ExitCode::from(code).into()
+    }
 }
 
 pub fn emit_success<T: Serialize>(
@@ -373,6 +505,148 @@ mod tests {
             r#"{"ok":false,"data":null,"error":{"code":"bad","message":"no"}}"#
         );
         assert_eq!(ExitCode::Conflict as i32, 4);
+    }
+
+    #[test]
+    fn stats_count_utf8_bytes_and_render_signed_rounded_percentages() {
+        let value = serde_json::json!({"message": "é🌱"});
+        let envelope = Envelope::success(&value);
+        let json = envelope.to_json().unwrap();
+        let toon = envelope.to_toon().unwrap();
+        assert_ne!(json.len(), json.chars().count());
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        write_success_with_stats(
+            OutputMode::Json,
+            &value,
+            false,
+            true,
+            &mut stdout,
+            &mut stderr,
+        )
+        .unwrap();
+        assert_eq!(stdout, format!("{json}\n").as_bytes());
+        let json_bytes = json.len() as i128;
+        let toon_bytes = toon.len() as i128;
+        let saved = json_bytes - toon_bytes;
+        let pct = (2 * saved * 100 + if saved >= 0 { json_bytes } else { -json_bytes })
+            / (2 * json_bytes);
+        assert_eq!(
+            String::from_utf8(stderr).unwrap(),
+            format!("stats: json={json_bytes}B toon={toon_bytes}B saved={saved}B ({pct}%)\n")
+        );
+
+        for (json_bytes, toon_bytes, expected) in [(200, 199, 1), (200, 201, -1), (100, 110, -10)] {
+            let mut stats = Vec::new();
+            write_stats(json_bytes, toon_bytes, &mut stats).unwrap();
+            assert!(
+                String::from_utf8(stats)
+                    .unwrap()
+                    .contains(&format!("({expected}%)"))
+            );
+        }
+    }
+
+    #[test]
+    fn stats_are_emitted_with_quiet_and_errors_keep_their_exit_codes() {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        write_success_with_stats(
+            OutputMode::Table,
+            &serde_json::json!({"ok": true}),
+            true,
+            true,
+            &mut stdout,
+            &mut stderr,
+        )
+        .unwrap();
+        assert!(stdout.is_empty());
+        assert!(
+            String::from_utf8(stderr)
+                .unwrap()
+                .starts_with("stats: json=")
+        );
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = write_error_with_stats(
+            OutputMode::Json,
+            ErrorCode::Conflict,
+            "stale plan",
+            false,
+            true,
+            &mut stdout,
+            &mut stderr,
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::Conflict);
+        assert_eq!(code as i32, 4);
+        assert_eq!(
+            String::from_utf8(stdout).unwrap(),
+            "{\"ok\":false,\"data\":null,\"error\":{\"code\":\"conflict\",\"message\":\"stale plan\"}}\n"
+        );
+        let error_envelope = Envelope::<()>::failure("conflict", "stale plan");
+        let error_json = error_envelope.to_json().unwrap();
+        let error_toon = error_envelope.to_toon().unwrap();
+        let error_stats = String::from_utf8(stderr).unwrap();
+        assert!(error_stats.starts_with(&format!(
+            "stats: json={}B toon={}B saved=",
+            error_json.len(),
+            error_toon.len()
+        )));
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        write_error_with_stats(
+            OutputMode::Table,
+            ErrorCode::Usage,
+            "bad input",
+            false,
+            true,
+            &mut stdout,
+            &mut stderr,
+        )
+        .unwrap();
+        assert!(stdout.is_empty());
+        let table_error = String::from_utf8(stderr).unwrap();
+        assert!(table_error.starts_with("stats: json="));
+        assert!(table_error.ends_with("bad input\n"));
+        assert_eq!(ExitCode::from(ErrorCode::Usage), ExitCode::Usage);
+        assert_eq!(ExitCode::from(ErrorCode::NotFound), ExitCode::NotFound);
+        assert_eq!(ExitCode::from(ErrorCode::General), ExitCode::General);
+        assert_eq!(ExitCode::from(ErrorCode::CommandFailed), ExitCode::General);
+        let _: std::process::ExitCode = ErrorCode::Conflict.into();
+    }
+
+    #[test]
+    fn stats_flag_is_global_before_and_after_a_subcommand() {
+        use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            output: OutputArgs,
+            #[command(subcommand)]
+            command: Action,
+        }
+
+        #[derive(Subcommand)]
+        enum Action {
+            List,
+        }
+
+        let command = apply_global_output_flags(Cli::command());
+        for args in [
+            vec!["tool", "--stats", "--quiet", "list"],
+            vec!["tool", "list", "--stats", "--quiet"],
+        ] {
+            let matches = command.clone().try_get_matches_from(args).unwrap();
+            let cli = Cli::from_arg_matches(&matches).unwrap();
+            assert!(cli.output.stats);
+            assert!(cli.output.quiet);
+            assert!(matches!(cli.command, Action::List));
+        }
     }
 
     #[test]

@@ -47,17 +47,14 @@ pub fn from_clap(tool: impl Into<String>, cmd: &clap::Command) -> CapabilitySche
             "--robot".to_owned(),
             "--format".to_owned(),
             "--quiet".to_owned(),
+            "--stats".to_owned(),
         ],
         commands,
         extras: None,
     }
 }
 
-fn collect_commands(
-    cmd: &clap::Command,
-    prefix: Option<&str>,
-    out: &mut Vec<CommandCapability>,
-) {
+fn collect_commands(cmd: &clap::Command, prefix: Option<&str>, out: &mut Vec<CommandCapability>) {
     for sub in cmd
         .get_subcommands()
         .filter(|sub| !sub.is_hide_set() && sub.get_name() != "help")
@@ -163,7 +160,10 @@ mod tests {
         assert_eq!(schema.tool, "seeds");
         assert_eq!(schema.output, "rhizome envelope");
         assert_eq!(schema.formats, vec!["table", "json", "toon"]);
-        assert_eq!(schema.global_flags, vec!["--robot", "--format", "--quiet"]);
+        assert_eq!(
+            schema.global_flags,
+            vec!["--robot", "--format", "--quiet", "--stats"]
+        );
         assert_eq!(schema.commands.len(), 2);
 
         assert_eq!(schema.commands[0].name, "add");
