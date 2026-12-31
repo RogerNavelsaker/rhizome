@@ -2,12 +2,15 @@
 pub mod capabilities;
 pub mod completions;
 pub mod doctor;
+pub mod hash;
 #[cfg(feature = "turso")]
 pub mod index;
 pub mod jsonl;
 pub mod lock;
 pub mod merge;
 pub mod output;
+pub mod plan_token;
+pub mod provenance;
 pub mod ui;
 
 use std::path::{Path, PathBuf};
