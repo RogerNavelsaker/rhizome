@@ -8,6 +8,7 @@ use tempfile::NamedTempFile;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum StoreError {
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
@@ -17,9 +18,31 @@ pub enum StoreError {
     #[error("database error: {0}")]
     Database(#[from] turso::Error),
     #[error("lock error: {0}")]
-    Lock(#[from] crate::lock::LockError),
-    #[error("store path contains a symlink or conflict")]
-    Conflict,
+    Lock(crate::lock::LockError),
+    #[error("{0}")]
+    Conflict(String),
+}
+
+impl StoreError {
+    pub fn error_code(&self) -> crate::output::ErrorCode {
+        match self {
+            Self::Io(error) if error.kind() == io::ErrorKind::NotFound => {
+                crate::output::ErrorCode::NotFound
+            }
+            Self::Conflict(_) => crate::output::ErrorCode::Conflict,
+            Self::Lock(error) => crate::lock::lock_error_code(error),
+            _ => crate::output::ErrorCode::General,
+        }
+    }
+}
+
+impl From<crate::lock::LockError> for StoreError {
+    fn from(error: crate::lock::LockError) -> Self {
+        match error {
+            crate::lock::LockError::Conflict(message) => Self::Conflict(message),
+            other => Self::Lock(other),
+        }
+    }
 }
 
 impl From<serde_json::Error> for StoreError {

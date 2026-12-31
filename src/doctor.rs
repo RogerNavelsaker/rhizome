@@ -1,16 +1,12 @@
-#[cfg(feature = "turso")]
-use crate::{
-    index::Source,
-    lock::{FileLock, LockMode},
-};
+use crate::lock::{FileLock, LockMode};
 use std::path::{Path, PathBuf};
-#[cfg(feature = "turso")]
 use std::time::Duration;
 use thiserror::Error;
 #[cfg(feature = "turso")]
 use turso::Builder;
 
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum DoctorError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -18,9 +14,28 @@ pub enum DoctorError {
     #[error("database error: {0}")]
     Database(#[from] turso::Error),
     #[error("lock error: {0}")]
-    Lock(#[from] crate::lock::LockError),
-    #[error("store path contains a symlink or conflict")]
-    Conflict,
+    Lock(crate::lock::LockError),
+    #[error("{0}")]
+    Conflict(String),
+}
+
+impl DoctorError {
+    pub fn error_code(&self) -> crate::output::ErrorCode {
+        match self {
+            Self::Conflict(_) => crate::output::ErrorCode::Conflict,
+            Self::Lock(error) => crate::lock::lock_error_code(error),
+            _ => crate::output::ErrorCode::General,
+        }
+    }
+}
+
+impl From<crate::lock::LockError> for DoctorError {
+    fn from(error: crate::lock::LockError) -> Self {
+        match error {
+            crate::lock::LockError::Conflict(message) => Self::Conflict(message),
+            other => Self::Lock(other),
+        }
+    }
 }
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct DoctorReport {
@@ -30,8 +45,12 @@ pub struct DoctorReport {
     pub schema_version: Option<u32>,
 }
 
+#[derive(Clone, Debug)]
+pub struct Source {
+    pub path: PathBuf,
+}
+
 /// Check store directory, lock creation, index timestamps, and stored schema version.
-#[cfg(feature = "turso")]
 pub async fn doctor(
     store_root: impl AsRef<Path>,
     lock_path: impl AsRef<Path>,
@@ -42,7 +61,9 @@ pub async fn doctor(
     let root = store_root.as_ref();
     let root_exists = match std::fs::symlink_metadata(root) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() => {
-            return Err(DoctorError::Conflict);
+            return Err(DoctorError::Conflict(
+                "store root is a symlink or not a directory".into(),
+            ));
         }
         Ok(_) => true,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
@@ -75,39 +96,63 @@ pub async fn doctor(
     } else {
         false
     };
-    let index = index_path.as_ref();
-    if let Ok(metadata) = std::fs::symlink_metadata(index) {
-        if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
-            return Err(DoctorError::Conflict);
-        }
-    }
+    #[cfg(feature = "turso")]
     let mut index_fresh = false;
+    #[cfg(feature = "turso")]
     let mut schema_version = None;
-    if index.exists() {
-        match read_schema_version(index).await {
-            Ok(version) => schema_version = version,
-            Err(error)
-                if !lock_writable
-                    && matches!(error, turso::Error::IoError(kind, _) if matches!(kind, std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem)) =>
-                {}
-            Err(error) => return Err(error.into()),
+    #[cfg(not(feature = "turso"))]
+    let (index_fresh, schema_version) = (false, None);
+    #[cfg(feature = "turso")]
+    {
+        let index = index_path.as_ref();
+        if let Some(parent) = index.parent() {
+            if let Ok(metadata) = std::fs::symlink_metadata(parent) {
+                if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
+                    return Err(DoctorError::Conflict(
+                        "index parent is a symlink or not a directory".into(),
+                    ));
+                }
+            }
         }
-        match crate::index::sources_unchanged(index, sources, expected_schema).await {
-            Ok(fresh) => index_fresh = fresh,
-            Err(crate::jsonl::StoreError::Database(turso::Error::IoError(kind, _)))
-                if !lock_writable
-                    && matches!(
-                        kind,
-                        std::io::ErrorKind::PermissionDenied
-                            | std::io::ErrorKind::ReadOnlyFilesystem
-                    ) => {}
-            Err(crate::jsonl::StoreError::Database(error)) => return Err(error.into()),
-            Err(crate::jsonl::StoreError::Io(error)) => return Err(error.into()),
-            Err(crate::jsonl::StoreError::Lock(error)) => return Err(error.into()),
-            Err(crate::jsonl::StoreError::Json(_)) => return Err(DoctorError::Conflict),
-            Err(crate::jsonl::StoreError::Conflict) => return Err(DoctorError::Conflict),
+        if let Ok(metadata) = std::fs::symlink_metadata(index) {
+            if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+                return Err(DoctorError::Conflict(
+                    "index path is a symlink or not a regular file".into(),
+                ));
+            }
+        }
+        if index.exists() {
+            match read_schema_version(index).await {
+                Ok(version) => schema_version = version,
+                Err(error)
+                    if !lock_writable
+                        && matches!(error, turso::Error::IoError(kind, _) if matches!(kind, std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem)) =>
+                    {}
+                Err(error) => return Err(error.into()),
+            }
+            match crate::index::sources_unchanged(index, sources, expected_schema).await {
+                Ok(fresh) => index_fresh = fresh,
+                Err(crate::jsonl::StoreError::Database(turso::Error::IoError(kind, _)))
+                    if !lock_writable
+                        && matches!(
+                            kind,
+                            std::io::ErrorKind::PermissionDenied
+                                | std::io::ErrorKind::ReadOnlyFilesystem
+                        ) => {}
+                Err(crate::jsonl::StoreError::Database(error)) => return Err(error.into()),
+                Err(crate::jsonl::StoreError::Io(error)) => return Err(error.into()),
+                Err(crate::jsonl::StoreError::Lock(error)) => return Err(error.into()),
+                Err(crate::jsonl::StoreError::Json(message)) => {
+                    return Err(DoctorError::Conflict(message));
+                }
+                Err(crate::jsonl::StoreError::Conflict(message)) => {
+                    return Err(DoctorError::Conflict(message));
+                }
+            }
         }
     }
+    #[cfg(not(feature = "turso"))]
+    let _ = (index_path, sources, expected_schema);
     Ok(DoctorReport {
         store_root_exists: root_exists,
         lock_writable,
@@ -160,7 +205,7 @@ mod tests {
         std::os::unix::fs::symlink(&target, &index).unwrap();
         assert!(matches!(
             doctor(dir.path(), default_lock_path(dir.path()), &index, &[], 1).await,
-            Err(DoctorError::Conflict)
+            Err(DoctorError::Conflict(_))
         ));
         std::fs::remove_file(index).unwrap();
         let lock = default_lock_path(dir.path());
@@ -168,7 +213,7 @@ mod tests {
         std::os::unix::fs::symlink(&target, &lock).unwrap();
         assert!(matches!(
             doctor(dir.path(), &lock, dir.path().join("index.db"), &[], 1).await,
-            Err(DoctorError::Lock(crate::lock::LockError::Conflict))
+            Err(DoctorError::Conflict(_))
         ));
     }
     #[tokio::test]
@@ -291,5 +336,33 @@ mod tests {
         .await
         .unwrap();
         assert!(!report.index_fresh);
+    }
+}
+
+#[cfg(all(test, not(feature = "turso")))]
+mod no_turso_tests {
+    use super::*;
+
+    #[test]
+    fn doctor_is_available_without_turso_and_reports_unknown_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let future = doctor(
+            dir.path(),
+            dir.path().join("doctor.lock"),
+            dir.path().join("index.db"),
+            &[],
+            1,
+        );
+        let waker = std::task::Waker::noop();
+        let mut context = std::task::Context::from_waker(waker);
+        let mut future = Box::pin(future);
+        let report = match std::future::Future::poll(future.as_mut(), &mut context) {
+            std::task::Poll::Ready(result) => result.unwrap(),
+            std::task::Poll::Pending => panic!("no-turso doctor should not suspend"),
+        };
+        assert!(report.store_root_exists);
+        assert!(report.lock_writable);
+        assert!(!report.index_fresh);
+        assert_eq!(report.schema_version, None);
     }
 }

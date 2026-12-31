@@ -119,29 +119,25 @@ impl ErrorCode {
 
 /// Maps common standard and store errors to the stable CLI error contract.
 pub fn std_error_code(error: &(dyn std::error::Error + 'static)) -> ErrorCode {
-    if let Some(lock) = error.downcast_ref::<crate::lock::LockError>() {
-        return match lock {
-            crate::lock::LockError::TimedOut | crate::lock::LockError::Conflict => {
-                ErrorCode::Conflict
-            }
-            crate::lock::LockError::Io(_) => ErrorCode::General,
-        };
-    }
-    if let Some(store) = error.downcast_ref::<crate::jsonl::StoreError>() {
-        return match store {
-            crate::jsonl::StoreError::Lock(lock) => std_error_code(lock),
-            crate::jsonl::StoreError::Conflict => ErrorCode::Conflict,
-            crate::jsonl::StoreError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
+    let mut current = Some(error);
+    while let Some(error) = current {
+        if let Some(lock) = error.downcast_ref::<crate::lock::LockError>() {
+            return crate::lock::lock_error_code(lock);
+        }
+        if let Some(store) = error.downcast_ref::<crate::jsonl::StoreError>() {
+            return store.error_code();
+        }
+        if let Some(doctor) = error.downcast_ref::<crate::doctor::DoctorError>() {
+            return doctor.error_code();
+        }
+        if let Some(io) = error.downcast_ref::<std::io::Error>() {
+            return if io.kind() == std::io::ErrorKind::NotFound {
                 ErrorCode::NotFound
-            }
-            _ => ErrorCode::General,
-        };
-    }
-    if let Some(io) = error.downcast_ref::<std::io::Error>() {
-        return match io.kind() {
-            std::io::ErrorKind::NotFound => ErrorCode::NotFound,
-            _ => ErrorCode::General,
-        };
+            } else {
+                ErrorCode::General
+            };
+        }
+        current = error.source();
     }
     ErrorCode::General
 }
@@ -386,7 +382,7 @@ mod tests {
             ErrorCode::Conflict
         );
         assert_eq!(
-            std_error_code(&crate::lock::LockError::Conflict),
+            std_error_code(&crate::lock::LockError::Conflict("fixture".into())),
             ErrorCode::Conflict
         );
         assert_eq!(

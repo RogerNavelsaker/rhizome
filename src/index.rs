@@ -7,19 +7,23 @@ use std::{
 use tempfile::NamedTempFile;
 use turso::{Builder, Database};
 
+pub use crate::doctor::Source;
 use crate::{
     jsonl::StoreError,
     lock::{FileLock, LockMode},
 };
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IndexStatus {
+    pub schema_version: Option<u32>,
+    pub fresh: bool,
+    pub timed_out: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SourceRecord {
     pub id: String,
     pub content: String,
-}
-#[derive(Clone, Debug)]
-pub struct Source {
-    pub path: PathBuf,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SourceState {
@@ -34,7 +38,7 @@ pub struct DbHandle {
 }
 impl DbHandle {
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
-        ensure_regular_index(path.as_ref())?;
+        check_db_path(path.as_ref())?;
         Ok(Self {
             database: Builder::new_local(path.as_ref().to_string_lossy().as_ref())
                 .build()
@@ -49,10 +53,24 @@ impl DbHandle {
     }
 }
 
-fn ensure_regular_index(path: &Path) -> Result<(), StoreError> {
+fn check_db_path(path: &Path) -> Result<(), StoreError> {
+    if let Some(parent) = path.parent() {
+        match fs::symlink_metadata(parent) {
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() => {
+                return Err(StoreError::Conflict(
+                    "index parent is a symlink or not a directory".into(),
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.file_type().is_file() => {
-            Err(StoreError::Conflict)
+            Err(StoreError::Conflict(
+                "index path is a symlink or not a regular file".into(),
+            ))
         }
         Ok(_) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -102,9 +120,13 @@ pub async fn rebuild_with_schema_version(
     schema_version: u32,
 ) -> Result<Database, StoreError> {
     let path = db_path.as_ref();
-    ensure_regular_index(path)?;
+    check_db_path(path)?;
     ensure_parent_dir(path)?;
-    let _lock = index_lock(path)?;
+    let _lock = index_lock(
+        path,
+        LockMode::Exclusive,
+        std::time::Duration::from_secs(30),
+    )?;
     rebuild_locked(path, sources, schema_version, true, |_| {
         Box::pin(async { Ok(()) })
     })
@@ -224,9 +246,13 @@ where
     F: for<'a> FnOnce(&'a turso::Connection) -> BuildFuture<'a>,
 {
     let path = db_path.as_ref();
-    ensure_regular_index(path)?;
+    check_db_path(path)?;
     ensure_parent_dir(path)?;
-    let _lock = index_lock(path)?;
+    let _lock = index_lock(
+        path,
+        LockMode::Exclusive,
+        std::time::Duration::from_secs(30),
+    )?;
     if path.exists()
         && sources_unchanged(path, sources, schema_version)
             .await
@@ -252,9 +278,13 @@ pub async fn rebuild_if_changed_with_schema_version(
     schema_version: u32,
 ) -> Result<(Database, bool), StoreError> {
     let path = db_path.as_ref();
-    ensure_regular_index(path)?;
+    check_db_path(path)?;
     ensure_parent_dir(path)?;
-    let _lock = index_lock(path)?;
+    let _lock = index_lock(
+        path,
+        LockMode::Exclusive,
+        std::time::Duration::from_secs(30),
+    )?;
     if path.exists()
         && sources_unchanged(path, sources, schema_version)
             .await
@@ -279,7 +309,11 @@ fn ensure_parent_dir(path: &Path) -> Result<&Path, StoreError> {
     Ok(parent)
 }
 
-fn index_lock(path: &Path) -> Result<FileLock, StoreError> {
+fn index_lock(
+    path: &Path,
+    mode: LockMode,
+    timeout: std::time::Duration,
+) -> Result<FileLock, StoreError> {
     let mut lock_path = path.as_os_str().to_os_string();
     lock_path.push(".lock");
     let root = path
@@ -289,9 +323,60 @@ fn index_lock(path: &Path) -> Result<FileLock, StoreError> {
     Ok(FileLock::acquire_nofollow(
         root,
         PathBuf::from(lock_path),
-        LockMode::Exclusive,
-        std::time::Duration::from_secs(30),
+        mode,
+        timeout,
     )?)
+}
+
+/// Checks index freshness while holding a shared index lock for the status read.
+/// A missing index returns stale without creating its parent or a lock file.
+pub async fn index_status_with_timeout(
+    db_path: &Path,
+    sources: &[Source],
+    expected_schema: u32,
+    timeout: std::time::Duration,
+) -> Result<IndexStatus, StoreError> {
+    check_db_path(db_path)?;
+    if !db_path.exists() {
+        return Ok(IndexStatus {
+            schema_version: None,
+            fresh: false,
+            timed_out: false,
+        });
+    }
+    let _lock = match index_lock(db_path, LockMode::Shared, timeout) {
+        Ok(lock) => lock,
+        Err(StoreError::Lock(crate::lock::LockError::TimedOut)) => {
+            return Ok(IndexStatus {
+                schema_version: None,
+                fresh: false,
+                timed_out: true,
+            });
+        }
+        Err(error) => return Err(error),
+    };
+    let db = DbHandle::open(db_path).await?;
+    let conn = db.connect()?;
+    let schema_version = read_schema_version(&conn).await?;
+    let fresh = sources_unchanged_conn(&conn, sources, expected_schema).await?;
+    drop(conn);
+    drop(db);
+    drop(_lock);
+    Ok(IndexStatus {
+        schema_version,
+        fresh,
+        timed_out: false,
+    })
+}
+
+async fn read_schema_version(conn: &turso::Connection) -> Result<Option<u32>, StoreError> {
+    let mut rows = conn
+        .query("SELECT schema_version FROM source_state LIMIT 1", ())
+        .await?;
+    Ok(match rows.next().await? {
+        Some(row) => u32::try_from(row.get::<i64>(0)?).ok(),
+        None => None,
+    })
 }
 pub(crate) async fn sources_unchanged(
     path: &Path,
@@ -300,6 +385,14 @@ pub(crate) async fn sources_unchanged(
 ) -> Result<bool, StoreError> {
     let db = DbHandle::open(path).await?;
     let conn = db.connect()?;
+    sources_unchanged_conn(&conn, sources, schema_version).await
+}
+
+async fn sources_unchanged_conn(
+    conn: &turso::Connection,
+    sources: &[Source],
+    schema_version: u32,
+) -> Result<bool, StoreError> {
     let mut rows = conn
         .query("SELECT path, hash, schema_version FROM source_state", ())
         .await?;
@@ -463,6 +556,97 @@ mod tests {
         assert!(rebuild_if_changed(&db, &sources).await.unwrap().1);
         std::fs::remove_file(&source).unwrap();
         assert!(rebuild_if_changed(&db, &sources).await.unwrap().1);
+    }
+
+    #[tokio::test]
+    async fn index_status_missing_is_non_mutating_and_fresh_status_releases_lock() {
+        let dir = tempdir().unwrap();
+        let missing = dir.path().join("not-created/index.db");
+        let status =
+            index_status_with_timeout(&missing, &[], 1, std::time::Duration::from_millis(50))
+                .await
+                .unwrap();
+        assert_eq!(
+            status,
+            IndexStatus {
+                schema_version: None,
+                fresh: false,
+                timed_out: false
+            }
+        );
+        assert!(!missing.parent().unwrap().exists());
+
+        let source = dir.path().join("source.jsonl");
+        let db_path = dir.path().join("index.db");
+        crate::jsonl::atomic_write_jsonl(
+            &source,
+            &[SourceRecord {
+                id: "x".into(),
+                content: "y".into(),
+            }],
+        )
+        .unwrap();
+        let sources = [Source { path: source }];
+        rebuild_if_changed_with_schema_version(&db_path, &sources, 7)
+            .await
+            .unwrap();
+        let status =
+            index_status_with_timeout(&db_path, &sources, 7, std::time::Duration::from_millis(50))
+                .await
+                .unwrap();
+        assert_eq!(
+            status,
+            IndexStatus {
+                schema_version: Some(7),
+                fresh: true,
+                timed_out: false
+            }
+        );
+        let guard = index_lock(
+            &db_path,
+            LockMode::Exclusive,
+            std::time::Duration::from_millis(50),
+        )
+        .unwrap();
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn index_status_maps_shared_lock_timeout_without_opening_database() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("index.db");
+        let source = dir.path().join("source.jsonl");
+        crate::jsonl::atomic_write_jsonl(
+            &source,
+            &[SourceRecord {
+                id: "x".into(),
+                content: "y".into(),
+            }],
+        )
+        .unwrap();
+        let sources = [Source { path: source }];
+        rebuild_if_changed_with_schema_version(&db_path, &sources, 3)
+            .await
+            .unwrap();
+        let holder = index_lock(
+            &db_path,
+            LockMode::Exclusive,
+            std::time::Duration::from_millis(50),
+        )
+        .unwrap();
+        let status =
+            index_status_with_timeout(&db_path, &sources, 3, std::time::Duration::from_millis(20))
+                .await
+                .unwrap();
+        assert_eq!(
+            status,
+            IndexStatus {
+                schema_version: None,
+                fresh: false,
+                timed_out: true
+            }
+        );
+        drop(holder);
     }
 
     #[tokio::test]
