@@ -2,8 +2,6 @@ use crate::lock::{FileLock, LockMode};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use thiserror::Error;
-#[cfg(feature = "turso")]
-use turso::Builder;
 
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -17,6 +15,8 @@ pub enum DoctorError {
     Lock(crate::lock::LockError),
     #[error("{0}")]
     Conflict(String),
+    #[error("{0}")]
+    Other(String),
 }
 
 impl DoctorError {
@@ -34,6 +34,19 @@ impl From<crate::lock::LockError> for DoctorError {
         match error {
             crate::lock::LockError::Conflict(message) => Self::Conflict(message),
             other => Self::Lock(other),
+        }
+    }
+}
+
+impl From<crate::jsonl::StoreError> for DoctorError {
+    fn from(error: crate::jsonl::StoreError) -> Self {
+        match error {
+            crate::jsonl::StoreError::Lock(error) => error.into(),
+            crate::jsonl::StoreError::Conflict(message) => Self::Conflict(message),
+            crate::jsonl::StoreError::Io(error) => Self::Io(error),
+            #[cfg(feature = "turso")]
+            crate::jsonl::StoreError::Database(error) => Self::Database(error),
+            crate::jsonl::StoreError::Json(message) => Self::Other(message),
         }
     }
 }
@@ -69,7 +82,12 @@ pub async fn doctor(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => return Err(error.into()),
     };
-    let lock_writable = if root_exists {
+    let access_writable = if root_exists {
+        effective_directory_writable(root)?
+    } else {
+        false
+    };
+    let lock_probe_writable = if root_exists {
         match FileLock::acquire_nofollow(
             root,
             lock_path,
@@ -97,6 +115,10 @@ pub async fn doctor(
         false
     };
     #[cfg(feature = "turso")]
+    let mut lock_writable = access_writable && lock_probe_writable;
+    #[cfg(not(feature = "turso"))]
+    let lock_writable = access_writable && lock_probe_writable;
+    #[cfg(feature = "turso")]
     let mut index_fresh = false;
     #[cfg(feature = "turso")]
     let mut schema_version = None;
@@ -105,50 +127,40 @@ pub async fn doctor(
     #[cfg(feature = "turso")]
     {
         let index = index_path.as_ref();
-        if let Some(parent) = index.parent() {
-            if let Ok(metadata) = std::fs::symlink_metadata(parent) {
-                if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
-                    return Err(DoctorError::Conflict(
-                        "index parent is a symlink or not a directory".into(),
-                    ));
-                }
+        match crate::index::index_status_with_timeout(
+            index,
+            sources,
+            expected_schema,
+            Duration::from_millis(100),
+        )
+        .await
+        {
+            Ok(status) if status.timed_out => {
+                lock_writable = false;
             }
+            Ok(status) => {
+                schema_version = status.schema_version;
+                index_fresh = status.fresh;
+            }
+            Err(crate::jsonl::StoreError::Database(turso::Error::IoError(kind, _)))
+                if !lock_writable
+                    && matches!(
+                        kind,
+                        std::io::ErrorKind::PermissionDenied
+                            | std::io::ErrorKind::ReadOnlyFilesystem
+                    ) => {}
+            Err(crate::jsonl::StoreError::Io(error))
+                if !lock_writable
+                    && matches!(
+                        error.kind(),
+                        std::io::ErrorKind::PermissionDenied
+                            | std::io::ErrorKind::ReadOnlyFilesystem
+                    ) => {}
+            Err(error) => return Err(error.into()),
         }
-        if let Ok(metadata) = std::fs::symlink_metadata(index) {
-            if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
-                return Err(DoctorError::Conflict(
-                    "index path is a symlink or not a regular file".into(),
-                ));
-            }
-        }
-        if index.exists() {
-            match read_schema_version(index).await {
-                Ok(version) => schema_version = version,
-                Err(error)
-                    if !lock_writable
-                        && matches!(error, turso::Error::IoError(kind, _) if matches!(kind, std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem)) =>
-                    {}
-                Err(error) => return Err(error.into()),
-            }
-            match crate::index::sources_unchanged(index, sources, expected_schema).await {
-                Ok(fresh) => index_fresh = fresh,
-                Err(crate::jsonl::StoreError::Database(turso::Error::IoError(kind, _)))
-                    if !lock_writable
-                        && matches!(
-                            kind,
-                            std::io::ErrorKind::PermissionDenied
-                                | std::io::ErrorKind::ReadOnlyFilesystem
-                        ) => {}
-                Err(crate::jsonl::StoreError::Database(error)) => return Err(error.into()),
-                Err(crate::jsonl::StoreError::Io(error)) => return Err(error.into()),
-                Err(crate::jsonl::StoreError::Lock(error)) => return Err(error.into()),
-                Err(crate::jsonl::StoreError::Json(message)) => {
-                    return Err(DoctorError::Conflict(message));
-                }
-                Err(crate::jsonl::StoreError::Conflict(message)) => {
-                    return Err(DoctorError::Conflict(message));
-                }
-            }
+        if !lock_writable {
+            schema_version = None;
+            index_fresh = false;
         }
     }
     #[cfg(not(feature = "turso"))]
@@ -161,19 +173,34 @@ pub async fn doctor(
     })
 }
 
-#[cfg(feature = "turso")]
-async fn read_schema_version(index: &Path) -> Result<Option<u32>, turso::Error> {
-    let db = Builder::new_local(index.to_string_lossy().as_ref())
-        .build()
-        .await?;
-    let conn = db.connect()?;
-    let mut rows = conn
-        .query("SELECT schema_version FROM source_state LIMIT 1", ())
-        .await?;
-    Ok(match rows.next().await? {
-        Some(row) => u32::try_from(row.get::<i64>(0)?).ok(),
-        None => None,
-    })
+#[cfg(unix)]
+fn effective_directory_writable(path: &Path) -> Result<bool, DoctorError> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let path = CString::new(path.as_os_str().as_bytes()).map_err(|error| {
+        DoctorError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, error))
+    })?;
+    let result =
+        unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::W_OK, libc::AT_EACCESS) };
+    if result == 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::PermissionDenied
+            | std::io::ErrorKind::ReadOnlyFilesystem
+            | std::io::ErrorKind::NotFound
+    ) {
+        Ok(false)
+    } else {
+        Err(error.into())
+    }
+}
+
+#[cfg(not(unix))]
+fn effective_directory_writable(path: &Path) -> Result<bool, DoctorError> {
+    let metadata = std::fs::metadata(path)?;
+    Ok(!metadata.permissions().readonly())
 }
 
 pub fn default_lock_path(store_root: impl AsRef<Path>) -> PathBuf {
@@ -215,6 +242,79 @@ mod tests {
             doctor(dir.path(), &lock, dir.path().join("index.db"), &[], 1).await,
             Err(DoctorError::Conflict(_))
         ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_only_store_with_writable_probe_lock_reports_not_writable() {
+        use std::os::unix::fs::PermissionsExt;
+        let uid = std::process::Command::new("id").arg("-u").output().unwrap();
+        let uid = String::from_utf8(uid.stdout).unwrap();
+        assert_ne!(
+            uid.trim(),
+            "0",
+            "permission acceptance requires a non-root effective UID"
+        );
+        let dir = tempdir().unwrap();
+        let probe_lock = default_lock_path(dir.path());
+        std::fs::write(&probe_lock, b"").unwrap();
+        std::fs::set_permissions(&probe_lock, std::fs::Permissions::from_mode(0o666)).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let report = doctor(dir.path(), &probe_lock, dir.path().join("index.db"), &[], 1)
+            .await
+            .unwrap();
+        assert!(!report.lock_writable);
+        assert!(!report.index_fresh);
+        assert_eq!(report.schema_version, None);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_file(&probe_lock).unwrap();
+        let target = dir.path().join("target.lock");
+        std::fs::write(&target, b"").unwrap();
+        std::os::unix::fs::symlink(&target, &probe_lock).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(matches!(
+            doctor(dir.path(), &probe_lock, dir.path().join("index.db"), &[], 1).await,
+            Err(DoctorError::Conflict(_))
+        ));
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn doctor_maps_index_lock_contention_to_not_writable() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("source.jsonl");
+        let index = dir.path().join("index.db");
+        crate::jsonl::atomic_write_jsonl(
+            &source,
+            &[SourceRecord {
+                id: "x".into(),
+                content: "y".into(),
+            }],
+        )
+        .unwrap();
+        crate::index::rebuild_if_changed_with_schema_version(
+            &index,
+            &[crate::index::Source { path: source }],
+            1,
+        )
+        .await
+        .unwrap();
+        let mut lock_path = index.as_os_str().to_os_string();
+        lock_path.push(".lock");
+        let holder = FileLock::acquire_nofollow(
+            dir.path(),
+            PathBuf::from(lock_path),
+            LockMode::Exclusive,
+            Duration::from_millis(50),
+        )
+        .unwrap();
+        let report = doctor(dir.path(), default_lock_path(dir.path()), &index, &[], 1)
+            .await
+            .unwrap();
+        assert!(!report.lock_writable);
+        assert!(!report.index_fresh);
+        assert_eq!(report.schema_version, None);
+        drop(holder);
     }
     #[tokio::test]
     async fn checks_store_lock_and_schema() {
