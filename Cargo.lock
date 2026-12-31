@@ -2118,6 +2118,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "clap_complete_nushell",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
