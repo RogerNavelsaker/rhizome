@@ -12,6 +12,7 @@ pub mod output;
 pub mod plan_token;
 pub mod provenance;
 pub mod ui;
+pub mod verify;
 
 use std::path::{Path, PathBuf};
 
