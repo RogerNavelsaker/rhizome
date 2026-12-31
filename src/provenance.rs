@@ -131,7 +131,16 @@ pub fn parse_source_ref(raw: &str) -> Result<(RefKind, &str), ProvenanceError> {
                 .or_else(|| locator.strip_prefix("http://"))
                 .ok_or_else(|| ProvenanceError::UnsupportedScheme(raw.into()))?;
             let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
-            if host.is_empty()
+            let host_port = host.rsplit('@').next().unwrap_or_default();
+            let host_name = if let Some(bracketed) = host_port.strip_prefix('[') {
+                bracketed
+                    .split_once(']')
+                    .map(|(name, _)| name)
+                    .unwrap_or_default()
+            } else {
+                host_port.split(':').next().unwrap_or_default()
+            };
+            if host_name.is_empty()
                 || host
                     .bytes()
                     .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
@@ -497,6 +506,7 @@ mod tests {
         assert!(parse_source_ref("file:a%20b").is_err());
         assert!(parse_source_ref("url:https://example.org/a%20b").is_ok());
         assert!(parse_source_ref("url:https://").is_err());
+        assert!(parse_source_ref("url:https://:8080/path").is_err());
         assert!(parse_source_ref("record:unknown:id").is_err());
         assert!(parse_source_ref("wat:x").is_err());
     }
@@ -545,6 +555,7 @@ mod tests {
             validate_file_ref_in_root(root.path(), "missing"),
             Err(ProvenanceError::MissingTarget(_))
         ));
+        assert!(validate_path_in_root(root.path(), Path::new("missing/nested/path")).is_ok());
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink("/etc/passwd", root.path().join("escape")).unwrap();
@@ -563,6 +574,10 @@ mod tests {
             Confidence::Verified
         );
         assert_eq!(Confidence::Hypothesis.to_string(), "hypothesis");
+        assert_eq!(
+            ProvenanceError::InvalidSyntax("x".into()).error_code(),
+            crate::output::ErrorCode::Usage
+        );
         let root = tempfile::tempdir().unwrap();
         let file = root.path().join(".seeds/issues.jsonl");
         fs::create_dir_all(file.parent().unwrap()).unwrap();
