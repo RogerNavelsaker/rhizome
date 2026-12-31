@@ -181,6 +181,9 @@ pub fn validate_path_in_root(root: &Path, rel: &Path) -> Result<PathBuf, Provena
     }
     let root_canon =
         fs::canonicalize(root).map_err(|_| ProvenanceError::InvalidRoot(root.into()))?;
+    if rel == Path::new(".") {
+        return Ok(root_canon);
+    }
     let mut current = root.to_path_buf();
     for component in rel.components() {
         if let Component::Normal(name) = component {
@@ -396,7 +399,8 @@ pub fn resolve_record_ref(
             )));
         }
     }
-    let mut matches = BTreeSet::new();
+    let mut match_count = 0;
+    let mut locators = BTreeSet::new();
     for file in files {
         if !file.is_file() {
             continue;
@@ -404,7 +408,8 @@ pub fn resolve_record_ref(
         if store == "humus" {
             let text = fs::read_to_string(&file)?;
             if frontmatter_id(&text).as_deref() == Some(lookup_id) {
-                matches.insert(
+                match_count += 1;
+                locators.insert(
                     file.strip_prefix(base)
                         .unwrap_or(&file)
                         .display()
@@ -422,7 +427,8 @@ pub fn resolve_record_ref(
                     value.get("source").and_then(serde_json::Value::as_str) == Some(source)
                 })
             {
-                matches.insert(
+                match_count += 1;
+                locators.insert(
                     file.strip_prefix(base)
                         .unwrap_or(&file)
                         .display()
@@ -431,10 +437,10 @@ pub fn resolve_record_ref(
             }
         }
     }
-    Ok(match matches.len() {
+    Ok(match match_count {
         0 => RecordRefStatus::Missing,
         1 => RecordRefStatus::Found,
-        _ => RecordRefStatus::Ambiguous(matches.into_iter().collect()),
+        _ => RecordRefStatus::Ambiguous(locators.into_iter().collect()),
     })
 }
 
@@ -542,6 +548,14 @@ mod tests {
     #[test]
     fn path_validation_rejects_escape_symlink_and_missing_file() {
         let root = tempfile::tempdir().unwrap();
+        assert_eq!(
+            validate_path_in_root(root.path(), Path::new(".")).unwrap(),
+            fs::canonicalize(root.path()).unwrap()
+        );
+        assert_eq!(
+            validate_path_in_root(root.path(), Path::new("./")).unwrap(),
+            fs::canonicalize(root.path()).unwrap()
+        );
         fs::write(root.path().join("ok"), "x").unwrap();
         assert_eq!(
             validate_file_ref_in_root(root.path(), "ok").unwrap(),
@@ -560,6 +574,12 @@ mod tests {
         {
             std::os::unix::fs::symlink("/etc/passwd", root.path().join("escape")).unwrap();
             assert!(validate_path_in_root(root.path(), Path::new("escape")).is_err());
+            let link_root = root.path().join("root-link");
+            std::os::unix::fs::symlink(root.path(), &link_root).unwrap();
+            assert_eq!(
+                validate_path_in_root(&link_root, Path::new(".")).unwrap(),
+                fs::canonicalize(root.path()).unwrap()
+            );
         }
     }
 
@@ -598,6 +618,21 @@ mod tests {
                 ".mulch/archive/z.jsonl".into(),
                 ".mulch/expertise/a.jsonl".into()
             ])
+        );
+        let truffle_dir = root.path().join(".truffle");
+        fs::create_dir_all(&truffle_dir).unwrap();
+        fs::write(
+            truffle_dir.join("documents.jsonl"),
+            "{\"id\":\"same\",\"source\":\"one.md\"}\n{\"id\":\"same\",\"source\":\"two.md\"}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_record_ref(root.path(), root.path(), "truffle", "same").unwrap(),
+            RecordRefStatus::Ambiguous(vec![".truffle/documents.jsonl".into()])
+        );
+        assert_eq!(
+            resolve_record_ref(root.path(), root.path(), "truffle", "one.md#same").unwrap(),
+            RecordRefStatus::Found
         );
     }
 }
