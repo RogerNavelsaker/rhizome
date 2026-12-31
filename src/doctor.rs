@@ -114,9 +114,6 @@ pub async fn doctor(
     } else {
         false
     };
-    #[cfg(feature = "turso")]
-    let mut lock_writable = access_writable && lock_probe_writable;
-    #[cfg(not(feature = "turso"))]
     let lock_writable = access_writable && lock_probe_writable;
     #[cfg(feature = "turso")]
     let mut index_fresh = false;
@@ -135,9 +132,7 @@ pub async fn doctor(
         )
         .await
         {
-            Ok(status) if status.timed_out => {
-                lock_writable = false;
-            }
+            Ok(status) if status.timed_out => {}
             Ok(status) => {
                 schema_version = status.schema_version;
                 index_fresh = status.fresh;
@@ -157,10 +152,6 @@ pub async fn doctor(
                             | std::io::ErrorKind::ReadOnlyFilesystem
                     ) => {}
             Err(error) => return Err(error.into()),
-        }
-        if !lock_writable {
-            schema_version = None;
-            index_fresh = false;
         }
     }
     #[cfg(not(feature = "turso"))]
@@ -280,7 +271,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn doctor_maps_index_lock_contention_to_not_writable() {
+    async fn doctor_index_lock_timeout_does_not_change_store_lock_result() {
         let dir = tempdir().unwrap();
         let source = dir.path().join("source.jsonl");
         let index = dir.path().join("index.db");
@@ -311,9 +302,54 @@ mod tests {
         let report = doctor(dir.path(), default_lock_path(dir.path()), &index, &[], 1)
             .await
             .unwrap();
-        assert!(!report.lock_writable);
+        assert!(report.lock_writable);
         assert!(!report.index_fresh);
         assert_eq!(report.schema_version, None);
+        drop(holder);
+    }
+
+    #[tokio::test]
+    async fn fresh_index_status_is_kept_when_store_lock_probe_times_out() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("source.jsonl");
+        let index = dir.path().join("index.db");
+        crate::jsonl::atomic_write_jsonl(
+            &source,
+            &[SourceRecord {
+                id: "x".into(),
+                content: "y".into(),
+            }],
+        )
+        .unwrap();
+        crate::index::rebuild_if_changed_with_schema_version(
+            &index,
+            &[crate::index::Source {
+                path: source.clone(),
+            }],
+            9,
+        )
+        .await
+        .unwrap();
+        let store_lock = default_lock_path(dir.path());
+        let holder = FileLock::acquire_nofollow(
+            dir.path(),
+            &store_lock,
+            LockMode::Exclusive,
+            Duration::from_millis(50),
+        )
+        .unwrap();
+        let report = doctor(
+            dir.path(),
+            &store_lock,
+            &index,
+            &[Source { path: source }],
+            9,
+        )
+        .await
+        .unwrap();
+        assert!(!report.lock_writable);
+        assert!(report.index_fresh);
+        assert_eq!(report.schema_version, Some(9));
         drop(holder);
     }
     #[tokio::test]
