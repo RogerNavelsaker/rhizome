@@ -775,3 +775,257 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, feature = "turso", target_os = "linux"))]
+mod linux_turso_acceptance {
+    use std::{
+        collections::BTreeMap,
+        os::unix::fs::PermissionsExt,
+        path::{Path, PathBuf},
+    };
+    use tempfile::tempdir;
+    use turso::{Builder, Connection, Database, Error};
+
+    fn assert_non_root() {
+        let euid = unsafe { libc::geteuid() };
+        assert_ne!(
+            euid, 0,
+            "permission acceptance requires non-root effective UID"
+        );
+    }
+
+    struct RestoreDirectory(PathBuf);
+
+    impl Drop for RestoreDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    async fn create_wal_database(path: &Path) -> (Database, Connection) {
+        let db = Builder::new_local(path.to_str().unwrap())
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; CREATE TABLE sentinel(value TEXT); INSERT INTO sentinel VALUES ('phase1 sentinel');",
+        )
+        .await
+        .unwrap();
+        assert!(
+            wal_path(path).exists(),
+            "fixture must have a WAL before chmod"
+        );
+        (db, conn)
+    }
+
+    fn wal_path(path: &Path) -> PathBuf {
+        let mut wal = path.as_os_str().to_os_string();
+        wal.push("-wal");
+        PathBuf::from(wal)
+    }
+
+    fn set_read_only_store(directory: &Path, database: &Path) {
+        std::fs::set_permissions(database, std::fs::Permissions::from_mode(0o644)).unwrap();
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = database.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let sidecar = PathBuf::from(sidecar);
+            if sidecar.exists() {
+                std::fs::set_permissions(sidecar, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+        }
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o555)).unwrap();
+    }
+
+    async fn read_sentinel(path: &Path) -> Result<Option<String>, Error> {
+        let db = Builder::new_local(path.to_str().unwrap()).build().await?;
+        let conn = db.connect()?;
+        let mut rows = conn.query("SELECT value FROM sentinel", ()).await?;
+        let value = match rows.next().await? {
+            Some(row) => Some(row.get::<String>(0)?),
+            None => None,
+        };
+        Ok(value)
+    }
+
+    fn directory_snapshot(path: &Path) -> BTreeMap<String, (Vec<u8>, u32)> {
+        std::fs::read_dir(path)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let metadata = entry.metadata().unwrap();
+                let contents = if metadata.is_file() {
+                    std::fs::read(entry.path()).unwrap()
+                } else {
+                    Vec::new()
+                };
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    (contents, metadata.permissions().mode() & 0o777),
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn writable_control_reads_sentinel() {
+        assert_non_root();
+        let dir = tempdir().unwrap();
+        let database = dir.path().join("control.db");
+        let (_writer_db, _writer_conn) = create_wal_database(&database).await;
+        assert_eq!(
+            read_sentinel(&database).await.unwrap().as_deref(),
+            Some("phase1 sentinel")
+        );
+    }
+
+    #[tokio::test]
+    async fn readonly_0555_database_and_existing_writable_wal_read_sentinel() {
+        assert_non_root();
+        let dir = tempdir().unwrap();
+        let database = dir.path().join("readonly-wal.db");
+        let (_writer_db, _writer_conn) = create_wal_database(&database).await;
+        set_read_only_store(dir.path(), &database);
+        let _restore = RestoreDirectory(dir.path().to_path_buf());
+        assert_eq!(
+            std::fs::metadata(&database).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert_eq!(
+            std::fs::metadata(wal_path(&database))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+        assert_eq!(
+            read_sentinel(&database).await.unwrap().as_deref(),
+            Some("phase1 sentinel")
+        );
+    }
+
+    #[tokio::test]
+    async fn readonly_0555_0444_database_fails_with_permission_denied() {
+        assert_non_root();
+        let dir = tempdir().unwrap();
+        let database = dir.path().join("readonly-db.db");
+        let (_writer_db, _writer_conn) = create_wal_database(&database).await;
+        set_read_only_store(dir.path(), &database);
+        std::fs::set_permissions(&database, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let _restore = RestoreDirectory(dir.path().to_path_buf());
+        let error = read_sentinel(&database).await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Error::IoError(std::io::ErrorKind::PermissionDenied, "open")
+            ),
+            "unexpected open error: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn doctor_denied_open_falls_back_without_changing_directory_contents() {
+        assert_non_root();
+        let dir = tempdir().unwrap();
+        let database = dir.path().join("doctor-denied.db");
+        let (_writer_db, _writer_conn) = create_wal_database(&database).await;
+        set_read_only_store(dir.path(), &database);
+        std::fs::set_permissions(&database, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let _restore = RestoreDirectory(dir.path().to_path_buf());
+        let before = directory_snapshot(dir.path());
+        let report = crate::doctor::doctor(
+            dir.path(),
+            crate::doctor::default_lock_path(dir.path()),
+            &database,
+            &[],
+            1,
+        )
+        .await
+        .unwrap();
+        assert!(!report.lock_writable);
+        assert!(!report.index_fresh);
+        assert_eq!(report.schema_version, None);
+        assert_eq!(directory_snapshot(dir.path()), before);
+    }
+
+    #[tokio::test]
+    async fn doctor_reports_fresh_index_with_existing_wal_in_read_only_store() {
+        assert_non_root();
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("source.jsonl");
+        let database = dir.path().join("doctor-wal.db");
+        crate::jsonl::atomic_write_jsonl(
+            &source,
+            &[super::SourceRecord {
+                id: "doc".into(),
+                content: "doctor wal sentinel".into(),
+            }],
+        )
+        .unwrap();
+        let state = super::source_state(&source).unwrap();
+        let (db, conn) = create_wal_database(&database).await;
+        conn.execute(
+            "CREATE TABLE source_state(path TEXT PRIMARY KEY, hash TEXT NOT NULL, mtime_ns TEXT NOT NULL, schema_version INTEGER NOT NULL)",
+            (),
+        )
+        .await
+        .unwrap();
+        let mtime_ns = state.mtime_ns.to_string();
+        conn.execute(
+            "INSERT INTO source_state VALUES (?1, ?2, ?3, ?4)",
+            (
+                state.path.as_str(),
+                state.hash.as_str(),
+                mtime_ns.as_str(),
+                2_i64,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(wal_path(&database).exists());
+        set_read_only_store(dir.path(), &database);
+        let _restore = RestoreDirectory(dir.path().to_path_buf());
+        let report = crate::doctor::doctor(
+            dir.path(),
+            crate::doctor::default_lock_path(dir.path()),
+            &database,
+            &[crate::doctor::Source { path: source }],
+            2,
+        )
+        .await
+        .unwrap();
+        assert!(!report.lock_writable);
+        assert!(report.index_fresh);
+        assert_eq!(report.schema_version, Some(2));
+        drop(conn);
+        drop(db);
+    }
+
+    #[tokio::test]
+    async fn readonly_0555_missing_wal_fails_with_permission_denied() {
+        assert_non_root();
+        let dir = tempdir().unwrap();
+        let database = dir.path().join("missing-wal.db");
+        let (writer_db, writer_conn) = create_wal_database(&database).await;
+        drop(writer_conn);
+        drop(writer_db);
+        let wal = wal_path(&database);
+        if wal.exists() {
+            std::fs::remove_file(&wal).unwrap();
+        }
+        assert!(!wal.exists(), "missing-WAL fixture must not have a WAL");
+        set_read_only_store(dir.path(), &database);
+        let _restore = RestoreDirectory(dir.path().to_path_buf());
+        let error = read_sentinel(&database).await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Error::IoError(std::io::ErrorKind::PermissionDenied, "open")
+            ),
+            "unexpected open error: {error:?}"
+        );
+    }
+}
