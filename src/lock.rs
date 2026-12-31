@@ -116,11 +116,39 @@ impl FileLock {
     }
 }
 
+#[cfg(unix)]
 fn open_lock_nofollow(path: &Path, mode: LockMode) -> Result<Option<File>, LockError> {
     use std::os::unix::fs::OpenOptionsExt;
-    const O_NOFOLLOW: i32 = 0x20000;
     let mut options = OpenOptions::new();
-    options.custom_flags(O_NOFOLLOW);
+    options.custom_flags(libc::O_NOFOLLOW);
+    match mode {
+        LockMode::Shared => {
+            options.read(true);
+            match options.open(path) {
+                Ok(file) => Ok(Some(file)),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound
+                            | std::io::ErrorKind::PermissionDenied
+                            | std::io::ErrorKind::ReadOnlyFilesystem
+                    ) =>
+                {
+                    Ok(None)
+                }
+                Err(error) => Err(error.into()),
+            }
+        }
+        LockMode::Exclusive => {
+            options.write(true).create(true).truncate(false);
+            options.open(path).map(Some).map_err(Into::into)
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn open_lock_nofollow(path: &Path, mode: LockMode) -> Result<Option<File>, LockError> {
+    let mut options = OpenOptions::new();
     match mode {
         LockMode::Shared => {
             options.read(true);
