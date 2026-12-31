@@ -236,7 +236,7 @@ fn write_error_with_stats(
             .map_err(serde_json::Error::io)?;
     }
     let exit_code = code.into();
-    if quiet {
+    if quiet && mode != OutputMode::Table {
         return Ok(exit_code);
     }
     match mode {
@@ -612,6 +612,43 @@ mod tests {
         let table_error = String::from_utf8(stderr).unwrap();
         assert!(table_error.starts_with("stats: json="));
         assert!(table_error.ends_with("bad input\n"));
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        write_error_with_stats(
+            OutputMode::Table,
+            ErrorCode::Usage,
+            "quiet table diagnostic",
+            true,
+            true,
+            &mut stdout,
+            &mut stderr,
+        )
+        .unwrap();
+        assert!(stdout.is_empty());
+        let table_error = String::from_utf8(stderr).unwrap();
+        assert!(table_error.starts_with("stats: json="));
+        assert!(table_error.ends_with("quiet table diagnostic\n"));
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = write_error_with_stats(
+            OutputMode::Json,
+            ErrorCode::Usage,
+            "quiet machine error",
+            true,
+            true,
+            &mut stdout,
+            &mut stderr,
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::Usage);
+        assert!(stdout.is_empty());
+        assert!(
+            String::from_utf8(stderr)
+                .unwrap()
+                .starts_with("stats: json=")
+        );
         assert_eq!(ExitCode::from(ErrorCode::Usage), ExitCode::Usage);
         assert_eq!(ExitCode::from(ErrorCode::NotFound), ExitCode::NotFound);
         assert_eq!(ExitCode::from(ErrorCode::General), ExitCode::General);
