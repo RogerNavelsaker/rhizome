@@ -19,6 +19,8 @@ pub enum DoctorError {
     Database(#[from] turso::Error),
     #[error("lock error: {0}")]
     Lock(#[from] crate::lock::LockError),
+    #[error("store path contains a symlink or conflict")]
+    Conflict,
 }
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct DoctorReport {
@@ -38,27 +40,73 @@ pub async fn doctor(
     expected_schema: u32,
 ) -> Result<DoctorReport, DoctorError> {
     let root = store_root.as_ref();
-    let root_exists = root.is_dir();
+    let root_exists = match std::fs::symlink_metadata(root) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() => {
+            return Err(DoctorError::Conflict);
+        }
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error.into()),
+    };
     let lock_writable = if root_exists {
-        match FileLock::acquire(lock_path, LockMode::Exclusive, Duration::from_millis(100)) {
+        match FileLock::acquire_nofollow(
+            root,
+            lock_path,
+            LockMode::Exclusive,
+            Duration::from_millis(100),
+        ) {
             Ok(lock) => {
                 drop(lock);
                 true
             }
             Err(crate::lock::LockError::TimedOut) => false,
+            Err(crate::lock::LockError::Io(error))
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound
+                        | std::io::ErrorKind::PermissionDenied
+                        | std::io::ErrorKind::ReadOnlyFilesystem
+                ) =>
+            {
+                false
+            }
             Err(error) => return Err(error.into()),
         }
     } else {
         false
     };
     let index = index_path.as_ref();
+    if let Ok(metadata) = std::fs::symlink_metadata(index) {
+        if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+            return Err(DoctorError::Conflict);
+        }
+    }
     let mut index_fresh = false;
     let mut schema_version = None;
     if index.exists() {
-        schema_version = read_schema_version(index).await.unwrap_or(None);
-        index_fresh = crate::index::sources_unchanged(index, sources, expected_schema)
-            .await
-            .unwrap_or(false);
+        match read_schema_version(index).await {
+            Ok(version) => schema_version = version,
+            Err(error)
+                if !lock_writable
+                    && matches!(error, turso::Error::IoError(kind, _) if matches!(kind, std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem)) =>
+                {}
+            Err(error) => return Err(error.into()),
+        }
+        match crate::index::sources_unchanged(index, sources, expected_schema).await {
+            Ok(fresh) => index_fresh = fresh,
+            Err(crate::jsonl::StoreError::Database(turso::Error::IoError(kind, _)))
+                if !lock_writable
+                    && matches!(
+                        kind,
+                        std::io::ErrorKind::PermissionDenied
+                            | std::io::ErrorKind::ReadOnlyFilesystem
+                    ) => {}
+            Err(crate::jsonl::StoreError::Database(error)) => return Err(error.into()),
+            Err(crate::jsonl::StoreError::Io(error)) => return Err(error.into()),
+            Err(crate::jsonl::StoreError::Lock(error)) => return Err(error.into()),
+            Err(crate::jsonl::StoreError::Json(_)) => return Err(DoctorError::Conflict),
+            Err(crate::jsonl::StoreError::Conflict) => return Err(DoctorError::Conflict),
+        }
     }
     Ok(DoctorReport {
         store_root_exists: root_exists,
@@ -88,20 +136,40 @@ pub fn default_lock_path(store_root: impl AsRef<Path>) -> PathBuf {
 }
 
 #[cfg(all(test, feature = "turso"))]
+#[allow(deprecated)]
 mod tests {
     use super::*;
     use crate::index::{SourceRecord, rebuild};
     use tempfile::tempdir;
     #[tokio::test]
-    async fn corrupt_index_is_stale() {
+    async fn corrupt_index_error_is_surfaced() {
         let dir = tempdir().unwrap();
         let index = dir.path().join("index.db");
         std::fs::write(&index, b"corrupt database").unwrap();
-        let report = doctor(dir.path(), default_lock_path(dir.path()), index, &[], 1)
-            .await
-            .unwrap();
-        assert!(!report.index_fresh);
-        assert!(serde_json::to_string(&report).is_ok());
+        assert!(matches!(
+            doctor(dir.path(), default_lock_path(dir.path()), index, &[], 1).await,
+            Err(DoctorError::Database(_))
+        ));
+    }
+    #[tokio::test]
+    async fn doctor_rejects_symlinked_index_and_lock() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::write(&target, b"not an index").unwrap();
+        let index = dir.path().join("index.db");
+        std::os::unix::fs::symlink(&target, &index).unwrap();
+        assert!(matches!(
+            doctor(dir.path(), default_lock_path(dir.path()), &index, &[], 1).await,
+            Err(DoctorError::Conflict)
+        ));
+        std::fs::remove_file(index).unwrap();
+        let lock = default_lock_path(dir.path());
+        std::fs::remove_file(&lock).unwrap();
+        std::os::unix::fs::symlink(&target, &lock).unwrap();
+        assert!(matches!(
+            doctor(dir.path(), &lock, dir.path().join("index.db"), &[], 1).await,
+            Err(DoctorError::Lock(crate::lock::LockError::Conflict))
+        ));
     }
     #[tokio::test]
     async fn checks_store_lock_and_schema() {

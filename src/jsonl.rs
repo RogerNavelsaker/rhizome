@@ -18,6 +18,8 @@ pub enum StoreError {
     Database(#[from] turso::Error),
     #[error("lock error: {0}")]
     Lock(#[from] crate::lock::LockError),
+    #[error("store path contains a symlink or conflict")]
+    Conflict,
 }
 
 impl From<serde_json::Error> for StoreError {
@@ -121,7 +123,12 @@ where
     let path = path.as_ref();
     let mut lock_name = path.as_os_str().to_os_string();
     lock_name.push(".lock");
-    let _lock = crate::lock::FileLock::acquire(
+    let root = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let _lock = crate::lock::FileLock::acquire_nofollow(
+        root,
         Path::new(&lock_name),
         crate::lock::LockMode::Exclusive,
         std::time::Duration::from_secs(30),

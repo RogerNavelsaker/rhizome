@@ -117,6 +117,35 @@ impl ErrorCode {
     }
 }
 
+/// Maps common standard and store errors to the stable CLI error contract.
+pub fn std_error_code(error: &(dyn std::error::Error + 'static)) -> ErrorCode {
+    if let Some(lock) = error.downcast_ref::<crate::lock::LockError>() {
+        return match lock {
+            crate::lock::LockError::TimedOut | crate::lock::LockError::Conflict => {
+                ErrorCode::Conflict
+            }
+            crate::lock::LockError::Io(_) => ErrorCode::General,
+        };
+    }
+    if let Some(store) = error.downcast_ref::<crate::jsonl::StoreError>() {
+        return match store {
+            crate::jsonl::StoreError::Lock(lock) => std_error_code(lock),
+            crate::jsonl::StoreError::Conflict => ErrorCode::Conflict,
+            crate::jsonl::StoreError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
+                ErrorCode::NotFound
+            }
+            _ => ErrorCode::General,
+        };
+    }
+    if let Some(io) = error.downcast_ref::<std::io::Error>() {
+        return match io.kind() {
+            std::io::ErrorKind::NotFound => ErrorCode::NotFound,
+            _ => ErrorCode::General,
+        };
+    }
+    ErrorCode::General
+}
+
 pub fn apply_global_output_flags(mut cmd: clap::Command) -> clap::Command {
     for id in ["robot", "format", "quiet"] {
         if cmd.get_arguments().any(|arg| arg.get_id() == id) {
@@ -348,6 +377,24 @@ mod tests {
             r#"{"ok":false,"data":null,"error":{"code":"bad","message":"no"}}"#
         );
         assert_eq!(ExitCode::Conflict as i32, 4);
+    }
+
+    #[test]
+    fn lock_errors_map_to_conflict_and_io_errors_keep_existing_codes() {
+        assert_eq!(
+            std_error_code(&crate::lock::LockError::TimedOut),
+            ErrorCode::Conflict
+        );
+        assert_eq!(
+            std_error_code(&crate::lock::LockError::Conflict),
+            ErrorCode::Conflict
+        );
+        assert_eq!(
+            std_error_code(&crate::jsonl::StoreError::Lock(
+                crate::lock::LockError::TimedOut
+            )),
+            ErrorCode::Conflict
+        );
     }
 
     #[test]
