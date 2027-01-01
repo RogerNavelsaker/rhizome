@@ -105,12 +105,24 @@ fn check_db_path(path: &Path) -> Result<(), StoreError> {
         };
         missing_prefix.reverse();
         let mut components_to_check = missing_prefix;
-        components_to_check.extend(components[index..].iter().filter_map(
-            |component| match component {
-                std::path::Component::Normal(name) => Some(name.to_os_string()),
-                _ => None,
-            },
-        ));
+        for component in &components[index..] {
+            match component {
+                std::path::Component::Normal(name) => {
+                    components_to_check.push(name.to_os_string());
+                }
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    return Err(StoreError::Conflict(
+                        "index path contains a parent component inside the store".into(),
+                    ));
+                }
+                _ => {
+                    return Err(StoreError::Conflict(
+                        "index path contains an invalid component inside the store".into(),
+                    ));
+                }
+            }
+        }
         for name in components_to_check {
             canonical_prefix.push(name);
             match fs::symlink_metadata(&canonical_prefix) {
@@ -541,6 +553,19 @@ mod tests {
         let db_path = dir.path().join(".truffle/missing/nested/index.db");
         check_db_path(&db_path).unwrap();
         assert!(!db_path.parent().unwrap().exists());
+    }
+
+    #[tokio::test]
+    async fn index_status_rejects_parent_components_inside_store_path() {
+        let dir = tempdir().unwrap();
+        let store = dir.path().join(".truffle");
+        fs::create_dir_all(store.join("nested")).unwrap();
+        let db_path = store.join("nested/../index.db");
+        assert!(matches!(
+            index_status_with_timeout(&db_path, &[], 1, std::time::Duration::from_millis(20)).await,
+            Err(StoreError::Conflict(_))
+        ));
+        assert!(!store.join("index.db").exists());
     }
     #[tokio::test]
     async fn custom_tables_and_sidecars() {
