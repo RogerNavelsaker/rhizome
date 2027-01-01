@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::io::{self, IsTerminal, Write};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
@@ -132,12 +132,8 @@ pub fn std_error_code(error: &(dyn std::error::Error + 'static)) -> ErrorCode {
         if let Some(doctor) = error.downcast_ref::<crate::doctor::DoctorError>() {
             return doctor.error_code();
         }
-        if let Some(io) = error.downcast_ref::<std::io::Error>() {
-            return if io.kind() == std::io::ErrorKind::NotFound {
-                ErrorCode::NotFound
-            } else {
-                ErrorCode::General
-            };
+        if error.downcast_ref::<std::io::Error>().is_some() {
+            return ErrorCode::General;
         }
         current = error.source();
     }
@@ -325,13 +321,14 @@ pub fn emit_failure(
     Ok(())
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(bound(deserialize = "T: serde::Deserialize<'de>"))]
 pub struct Envelope<T> {
     pub ok: bool,
     pub data: Option<T>,
     pub error: Option<OutputError>,
 }
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct OutputError {
     pub code: String,
     pub message: String,
@@ -701,6 +698,44 @@ mod tests {
                 crate::lock::LockError::TimedOut
             )),
             ErrorCode::Conflict
+        );
+        assert_eq!(
+            std_error_code(&std::io::Error::from(std::io::ErrorKind::NotFound)),
+            ErrorCode::General
+        );
+        assert_eq!(
+            std_error_code(&crate::jsonl::StoreError::Io(std::io::Error::from(
+                std::io::ErrorKind::NotFound
+            ))),
+            ErrorCode::General
+        );
+        assert_eq!(
+            std_error_code(&crate::jsonl::StoreError::Conflict("typed".into())),
+            ErrorCode::Conflict
+        );
+    }
+
+    #[test]
+    fn envelopes_deserialize_without_changing_their_json_shape() {
+        let success: Envelope<serde_json::Value> =
+            serde_json::from_str(r#"{"ok":true,"data":{"n":1},"error":null}"#).unwrap();
+        assert!(success.ok);
+        assert_eq!(success.data.unwrap()["n"], 1);
+        let failure: Envelope<()> = serde_json::from_str(
+            r#"{"ok":false,"data":null,"error":{"code":"conflict","message":"stale"}}"#,
+        )
+        .unwrap();
+        assert!(!failure.ok);
+        let error = failure.error.unwrap();
+        assert_eq!(error.code, "conflict");
+        assert_eq!(error.message, "stale");
+        assert_eq!(
+            serde_json::to_string(&OutputError {
+                code: "bad".into(),
+                message: "no".into(),
+            })
+            .unwrap(),
+            r#"{"code":"bad","message":"no"}"#
         );
     }
 

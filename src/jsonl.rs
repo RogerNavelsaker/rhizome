@@ -26,9 +26,7 @@ pub enum StoreError {
 impl StoreError {
     pub fn error_code(&self) -> crate::output::ErrorCode {
         match self {
-            Self::Io(error) if error.kind() == io::ErrorKind::NotFound => {
-                crate::output::ErrorCode::NotFound
-            }
+            Self::Io(_) => crate::output::ErrorCode::General,
             Self::Conflict(_) => crate::output::ErrorCode::Conflict,
             Self::Lock(error) => crate::lock::lock_error_code(error),
             _ => crate::output::ErrorCode::General,
@@ -206,5 +204,11 @@ mod tests {
             2
         );
         assert!(reader.read_next::<serde_json::Value>().unwrap().is_none());
+    }
+
+    #[test]
+    fn unexpected_not_found_io_is_general() {
+        let error = StoreError::Io(io::Error::from(io::ErrorKind::NotFound));
+        assert_eq!(error.error_code(), crate::output::ErrorCode::General);
     }
 }
