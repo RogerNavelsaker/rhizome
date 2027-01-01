@@ -78,39 +78,61 @@ fn check_db_path(path: &Path) -> Result<(), StoreError> {
         ".mycelium",
     ];
     let components: Vec<_> = absolute_parent.components().collect();
-    let marker_index = components.iter().rposition(|component| {
+    let marker_index = components.iter().position(|component| {
         component
             .as_os_str()
             .to_str()
             .is_some_and(|name| STORE_MARKERS.contains(&name))
     });
-    let (mut current, first_to_check) = if let Some(index) = marker_index {
-        let prefix: PathBuf = components[..index].iter().collect();
-        (fs::canonicalize(prefix)?, index)
+    let current = if let Some(index) = marker_index {
+        let mut prefix: PathBuf = components[..index].iter().collect();
+        let mut missing_prefix = Vec::new();
+        let mut canonical_prefix = loop {
+            match fs::canonicalize(&prefix) {
+                Ok(canonical) => break canonical,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let Some(name) = prefix.file_name().map(std::ffi::OsStr::to_os_string) else {
+                        return Err(error.into());
+                    };
+                    missing_prefix.push(name);
+                    prefix = prefix
+                        .parent()
+                        .ok_or_else(|| StoreError::Io(error))?
+                        .to_path_buf();
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
+        missing_prefix.reverse();
+        let mut components_to_check = missing_prefix;
+        components_to_check.extend(components[index..].iter().filter_map(
+            |component| match component {
+                std::path::Component::Normal(name) => Some(name.to_os_string()),
+                _ => None,
+            },
+        ));
+        for name in components_to_check {
+            canonical_prefix.push(name);
+            match fs::symlink_metadata(&canonical_prefix) {
+                Ok(metadata)
+                    if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() =>
+                {
+                    return Err(StoreError::Conflict(
+                        "index parent is a symlink or not a directory".into(),
+                    ));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        canonical_prefix
     } else {
         // For a caller-provided directory without a suite marker, its direct
         // parent is the store root. This also handles bare filenames.
-        (absolute_parent.clone(), components.len())
+        absolute_parent.clone()
     };
-    if marker_index.is_some() {
-        for component in &components[first_to_check..] {
-            if let std::path::Component::Normal(name) = component {
-                current.push(name);
-                match fs::symlink_metadata(&current) {
-                    Ok(metadata)
-                        if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() =>
-                    {
-                        return Err(StoreError::Conflict(
-                            "index parent is a symlink or not a directory".into(),
-                        ));
-                    }
-                    Ok(_) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-                    Err(error) => return Err(error.into()),
-                }
-            }
-        }
-    } else {
+    if marker_index.is_none() {
         match fs::symlink_metadata(&current) {
             Ok(metadata) if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() => {
                 return Err(StoreError::Conflict(
@@ -497,14 +519,14 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn db_path_rejects_symlinked_nested_store_directory() {
+    fn db_path_rejects_symlinked_nested_store_directory_even_before_nested_marker() {
         let dir = tempdir().unwrap();
         let store = dir.path().join(".truffle");
         let real = dir.path().join("real");
         fs::create_dir(&store).unwrap();
         fs::create_dir(&real).unwrap();
         std::os::unix::fs::symlink(&real, store.join("nested")).unwrap();
-        let db_path = store.join("nested/deeper/index.db");
+        let db_path = store.join("nested/.truffle/deeper/index.db");
         assert!(matches!(
             check_db_path(&db_path),
             Err(StoreError::Conflict(_))
@@ -855,6 +877,34 @@ mod tests {
                 .unwrap(),
             "nested"
         );
+    }
+
+    #[tokio::test]
+    async fn status_with_missing_store_ancestors_is_stale_without_creating_them() {
+        let dir = tempdir().unwrap();
+        let ancestor = dir.path().join("missing/parent");
+        let db_path = ancestor.join(".truffle/nested/index.db");
+        let status =
+            index_status_with_timeout(&db_path, &[], 1, std::time::Duration::from_millis(20))
+                .await
+                .unwrap();
+        assert_eq!(
+            status,
+            IndexStatus {
+                schema_version: None,
+                fresh: false,
+                timed_out: false,
+            }
+        );
+        assert!(!ancestor.exists());
+    }
+
+    #[tokio::test]
+    async fn rebuild_creates_missing_store_ancestors_and_nested_directories() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("missing/parent/.truffle/nested/index.db");
+        rebuild(&db_path, &[]).await.unwrap();
+        assert!(db_path.is_file());
     }
 }
 
