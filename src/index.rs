@@ -54,8 +54,64 @@ impl DbHandle {
 }
 
 fn check_db_path(path: &Path) -> Result<(), StoreError> {
-    if let Some(parent) = path.parent() {
-        match fs::symlink_metadata(parent) {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let absolute_parent = if parent.is_absolute() {
+        parent.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(parent)
+    };
+
+    // Store paths are rooted at one of these suite markers. Canonicalize only
+    // the repository-side prefix so legitimate OS aliases such as macOS /tmp
+    // are accepted, then inspect the store root and every relative directory
+    // without following links.
+    const STORE_MARKERS: &[&str] = &[
+        ".seeds",
+        ".mulch",
+        ".canopy",
+        ".scion",
+        ".espalier",
+        ".truffle",
+        ".mycelium",
+    ];
+    let components: Vec<_> = absolute_parent.components().collect();
+    let marker_index = components.iter().rposition(|component| {
+        component
+            .as_os_str()
+            .to_str()
+            .is_some_and(|name| STORE_MARKERS.contains(&name))
+    });
+    let (mut current, first_to_check) = if let Some(index) = marker_index {
+        let prefix: PathBuf = components[..index].iter().collect();
+        (fs::canonicalize(prefix)?, index)
+    } else {
+        // For a caller-provided directory without a suite marker, its direct
+        // parent is the store root. This also handles bare filenames.
+        (absolute_parent.clone(), components.len())
+    };
+    if marker_index.is_some() {
+        for component in &components[first_to_check..] {
+            if let std::path::Component::Normal(name) = component {
+                current.push(name);
+                match fs::symlink_metadata(&current) {
+                    Ok(metadata)
+                        if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() =>
+                    {
+                        return Err(StoreError::Conflict(
+                            "index parent is a symlink or not a directory".into(),
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+    } else {
+        match fs::symlink_metadata(&current) {
             Ok(metadata) if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() => {
                 return Err(StoreError::Conflict(
                     "index parent is a symlink or not a directory".into(),
@@ -437,6 +493,32 @@ mod tests {
         assert_eq!(state.hash, "absent");
         assert_eq!(state.mtime_ns, 0);
         assert_eq!(state.path, path.to_string_lossy());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn db_path_rejects_symlinked_nested_store_directory() {
+        let dir = tempdir().unwrap();
+        let store = dir.path().join(".truffle");
+        let real = dir.path().join("real");
+        fs::create_dir(&store).unwrap();
+        fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, store.join("nested")).unwrap();
+        let db_path = store.join("nested/deeper/index.db");
+        assert!(matches!(
+            check_db_path(&db_path),
+            Err(StoreError::Conflict(_))
+        ));
+        assert!(!db_path.exists());
+    }
+
+    #[test]
+    fn db_path_accepts_bare_and_missing_trailing_directories_without_writes() {
+        check_db_path(Path::new("index.db")).unwrap();
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join(".truffle/missing/nested/index.db");
+        check_db_path(&db_path).unwrap();
+        assert!(!db_path.parent().unwrap().exists());
     }
     #[tokio::test]
     async fn custom_tables_and_sidecars() {

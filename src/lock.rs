@@ -56,7 +56,47 @@ impl FileLock {
     ) -> Result<Self, LockError> {
         let root = root.as_ref();
         let path = path.as_ref();
-        let root_meta = std::fs::symlink_metadata(root)?;
+        let root_meta = match std::fs::symlink_metadata(root) {
+            Ok(metadata) => metadata,
+            Err(error)
+                if mode == LockMode::Shared && error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                let root_abs = if root.is_absolute() {
+                    root.to_path_buf()
+                } else {
+                    std::env::current_dir()?.join(root)
+                };
+                let candidate = if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    let cwd_path = std::env::current_dir()?.join(path);
+                    if cwd_path.starts_with(&root_abs) {
+                        cwd_path
+                    } else {
+                        root_abs.join(path)
+                    }
+                };
+                let parent = candidate
+                    .parent()
+                    .ok_or_else(|| LockError::Conflict("lock path has no parent".into()))?;
+                let relative_parent = parent.strip_prefix(&root_abs).map_err(|_| {
+                    LockError::Conflict("lock path is outside the store root".into())
+                })?;
+                if candidate.file_name().is_none() {
+                    return Err(LockError::Conflict("lock path has no filename".into()));
+                }
+                if relative_parent
+                    .components()
+                    .any(|component| !matches!(component, std::path::Component::Normal(_)))
+                {
+                    return Err(LockError::Conflict(
+                        "lock parent contains an invalid component".into(),
+                    ));
+                }
+                return Ok(Self { file: None });
+            }
+            Err(error) => return Err(error.into()),
+        };
         if !root_meta.file_type().is_dir() {
             return Err(LockError::Conflict(
                 "store root is a symlink or not a directory".into(),
@@ -208,7 +248,7 @@ impl FileLock {
         Self::lock_file(unsafe { File::from_raw_fd(fd) }, mode, timeout)
     }
 
-    #[deprecated(note = "use acquire_nofollow for symlink-safe locking")]
+    #[deprecated(note = "use acquire_nofollow or acquire_at_fd for symlink-safe locking")]
     pub fn acquire(
         path: impl AsRef<Path>,
         mode: LockMode,
@@ -316,7 +356,7 @@ fn open_lock_nofollow(path: &Path, mode: LockMode) -> Result<Option<File>, LockE
             }
         }
         LockMode::Exclusive => {
-            options.write(true).create(true).truncate(false);
+            options.read(true).write(true).create(true).truncate(false);
             match options.open(path) {
                 Ok(file) => Ok(Some(file)),
                 Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
@@ -464,6 +504,23 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn acquire_at_fd_shared_unlinked_directory_uses_noop_fallback() {
+        use std::os::fd::AsFd;
+        let dir = tempfile::tempdir().unwrap();
+        let fd = File::open(dir.path()).unwrap();
+        std::fs::remove_dir(dir.path()).unwrap();
+        let shared = FileLock::acquire_at_fd(
+            fd.as_fd(),
+            "lock",
+            LockMode::Shared,
+            Duration::from_millis(20),
+        )
+        .unwrap();
+        assert!(shared.file.is_none());
+    }
+
     #[test]
     fn shared_lock_creates_lock_in_writable_directory() {
         let dir = tempfile::tempdir().unwrap();
@@ -519,6 +576,37 @@ mod tests {
                 Duration::from_millis(50)
             ),
             Err(LockError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound
+        ));
+    }
+
+    #[test]
+    fn shared_lock_in_missing_store_root_is_noop_but_exclusive_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("not-created");
+        let path = root.join("nested/store.lock");
+        let shared =
+            FileLock::acquire_nofollow(&root, &path, LockMode::Shared, Duration::from_millis(20))
+                .unwrap();
+        assert!(shared.file.is_none());
+        assert!(!root.exists());
+        assert!(matches!(
+            FileLock::acquire_nofollow(
+                &root,
+                &path,
+                LockMode::Exclusive,
+                Duration::from_millis(20)
+            ),
+            Err(LockError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound
+        ));
+        let outside = dir.path().join("outside.lock");
+        assert!(matches!(
+            FileLock::acquire_nofollow(
+                &root,
+                &outside,
+                LockMode::Shared,
+                Duration::from_millis(20)
+            ),
+            Err(LockError::Conflict(_))
         ));
     }
 
