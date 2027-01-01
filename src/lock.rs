@@ -102,16 +102,24 @@ impl FileLock {
                 "store root is a symlink or not a directory".into(),
             ));
         }
+        let root_path = if root.is_absolute() {
+            root.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(root)
+        };
         let root = std::fs::canonicalize(root)?;
         let path = if path.is_absolute() {
-            path.to_path_buf()
+            path.strip_prefix(&root_path)
+                .or_else(|_| path.strip_prefix(&root))
+                .map(|relative| root.join(relative))
+                .unwrap_or_else(|_| path.to_path_buf())
         } else {
             let cwd_path = std::env::current_dir()?.join(path);
-            if cwd_path.starts_with(&root) {
-                cwd_path
-            } else {
-                root.join(path)
-            }
+            cwd_path
+                .strip_prefix(&root_path)
+                .or_else(|_| cwd_path.strip_prefix(&root))
+                .map(|relative| root.join(relative))
+                .unwrap_or_else(|_| root.join(path))
         };
         let parent = path
             .parent()
@@ -119,13 +127,16 @@ impl FileLock {
         let relative_parent = parent
             .strip_prefix(&root)
             .map_err(|_| LockError::Conflict("lock path is outside the store root".into()))?;
+        if relative_parent
+            .components()
+            .any(|component| !matches!(component, std::path::Component::Normal(_)))
+        {
+            return Err(LockError::Conflict(
+                "lock parent contains an invalid component".into(),
+            ));
+        }
         let mut current = root.clone();
         for component in relative_parent.components() {
-            if !matches!(component, std::path::Component::Normal(_)) {
-                return Err(LockError::Conflict(
-                    "lock parent contains an invalid component".into(),
-                ));
-            }
             current.push(component);
             match std::fs::symlink_metadata(&current) {
                 Ok(metadata)
@@ -553,6 +564,40 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nofollow_lock_accepts_alias_above_store_and_rejects_parent_components() {
+        let dir = tempfile::tempdir().unwrap();
+        let actual = dir.path().join("actual");
+        let alias = dir.path().join("alias");
+        let store = actual.join(".truffle");
+        std::fs::create_dir_all(&store).unwrap();
+        std::os::unix::fs::symlink(&actual, &alias).unwrap();
+
+        let lock_path = alias.join(".truffle/index.lock");
+        let lock = FileLock::acquire_nofollow(
+            alias.join(".truffle"),
+            &lock_path,
+            LockMode::Exclusive,
+            Duration::from_millis(50),
+        )
+        .unwrap();
+        assert!(store.join("index.lock").is_file());
+        drop(lock);
+
+        let noncanonical = store.join("nested/../other.lock");
+        assert!(matches!(
+            FileLock::acquire_nofollow(
+                &store,
+                noncanonical,
+                LockMode::Shared,
+                Duration::from_millis(20)
+            ),
+            Err(LockError::Conflict(_))
+        ));
+        assert!(!store.join("other.lock").exists());
     }
 
     #[test]
